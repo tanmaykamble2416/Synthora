@@ -10,8 +10,17 @@ from sqlalchemy.pool import NullPool
 
 from alembic import command
 
-APP_TABLES = {"users", "workspaces", "papers", "paper_sections", "paper_chunks", "paper_pages", "paper_references"}
-HEAD_REVISION = "0004"
+APP_TABLES = {
+    "users",
+    "workspaces",
+    "papers",
+    "paper_sections",
+    "paper_chunks",
+    "paper_pages",
+    "paper_references",
+    "paper_chunk_embeddings",
+}
+HEAD_REVISION = "0005"
 
 
 def _query(url: URL, sql: str) -> list[tuple]:
@@ -67,13 +76,16 @@ def test_composite_foreign_keys_exist_as_designed(test_db_url: URL) -> None:
     ]
 
 
-def test_no_vector_columns_yet(test_db_url: URL) -> None:
+def test_only_the_embedding_column_is_a_vector_of_384_dimensions(test_db_url: URL) -> None:
+    # Replaces Day 2's test_no_vector_columns_yet: migration 0005 (Day 7) adds exactly one vector column.
     rows = _query(
         test_db_url,
-        "SELECT table_name, column_name FROM information_schema.columns "
-        "WHERE table_schema = 'public' AND udt_name = 'vector'",
+        "SELECT c.relname, a.attname, a.atttypmod FROM pg_attribute a "
+        "JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "JOIN pg_type t ON t.oid = a.atttypid "
+        "WHERE n.nspname = 'public' AND t.typname = 'vector' AND a.attnum > 0 AND NOT a.attisdropped",
     )
-    assert rows == []
+    assert rows == [("paper_chunk_embeddings", "embedding", 384)]
 
 
 def test_step_downgrade_to_0001_and_back(alembic_config: Config, test_db_url: URL) -> None:
@@ -286,3 +298,146 @@ def test_0004_leaves_existing_rows_unclassified(alembic_config: Config, test_db_
 def test_0004_constraint_exists(test_db_url: URL) -> None:
     names = {r[0] for r in _query(test_db_url, "SELECT conname FROM pg_constraint WHERE contype = 'c'")}
     assert "ck_paper_chunks_content_type_valid" in names
+
+
+# --- Day 7: migration 0005 (paper_chunk_embeddings) ---------------------------------------------
+
+_CHUNK_A = "00000000-0000-0000-0000-00000000d771"
+_CHUNK_B = "00000000-0000-0000-0000-00000000d772"
+
+_DAY6_STATE_SQL = (
+    "SELECT 'paper', p.id::text, p.status, p.title, p.structure_source, p.grobid_outcome, p.processed_at::text, "
+    "p.updated_at::text FROM papers p WHERE p.workspace_id = '{ws}' "
+    "UNION ALL SELECT 'section', s.id::text, s.heading, s.section_number, s.section_type, s.text, s.page_start::text, "
+    "s.updated_at::text FROM paper_sections s JOIN papers p ON p.id = s.paper_id WHERE p.workspace_id = '{ws}' "
+    "UNION ALL SELECT 'chunk', c.id::text, c.text, c.token_count_method, c.content_type, c.token_count::text, "
+    "c.page_start || '-' || c.page_end, c.updated_at::text FROM paper_chunks c WHERE c.workspace_id = '{ws}' "
+    "UNION ALL SELECT 'page', pp.paper_id::text, pp.text, pp.extraction_status, NULL, pp.word_count::text, "
+    "pp.page_number::text, pp.updated_at::text FROM paper_pages pp JOIN papers p ON p.id = pp.paper_id "
+    "WHERE p.workspace_id = '{ws}' "
+    "UNION ALL SELECT 'reference', r.id::text, r.raw_text, r.title, r.doi, r.ref_index::text, NULL, r.updated_at::text "
+    "FROM paper_references r JOIN papers p ON p.id = r.paper_id WHERE p.workspace_id = '{ws}' "
+    "ORDER BY 1, 2"
+).format(ws=_WS)
+
+
+def _seed_day6_rows(url: URL) -> None:
+    """Rows exactly as Day 6 code (schema 0004) writes them, including non-ASCII text."""
+    _execute(
+        url,
+        f"INSERT INTO users (id, email, hashed_password) VALUES ('{_USER}', 'm5@example.com', 'x')",
+        f"INSERT INTO workspaces (id, owner_id, name) VALUES ('{_WS}', '{_USER}', 'W')",
+        "INSERT INTO papers (id, workspace_id, original_filename, storage_key, sha256, file_size_bytes, status, "
+        "page_count, title, structure_source, grobid_outcome, processed_at, last_extraction_attempt_at) "
+        f"VALUES ('{_PROCESSED}', '{_WS}', 'p.pdf', 'm5-k', repeat('f', 64), 1, 'processed', 2, "
+        "'AI – Powered Analytics', 'grobid', 'used', '2026-11-04 10:00+00', '2026-11-04 10:00+00')",
+        "INSERT INTO paper_pages (paper_id, page_number, text, char_count, word_count, extraction_status) "
+        f"VALUES ('{_PROCESSED}', 1, 'page • one', 10, 3, 'text')",
+        "INSERT INTO paper_sections (id, paper_id, order_index, heading, section_number, section_type, text, "
+        f"page_start, page_end) VALUES ('{_SECTION}', '{_PROCESSED}', 0, 'RELATED WORK', 'II.', 'related_work', "
+        "'Text é', 1, 2)",
+        "INSERT INTO paper_chunks (id, paper_id, workspace_id, section_id, chunk_index, text, token_count, "
+        f"token_count_method, content_type, page_start, page_end) VALUES ('{_CHUNK_A}', '{_PROCESSED}', '{_WS}', "
+        f"'{_SECTION}', 0, 'Chunk • é text', 3, 'word_proxy', 'text', 1, 1), ('{_CHUNK_B}', '{_PROCESSED}', '{_WS}', "
+        f"'{_SECTION}', 1, 'A | B | C', 5, 'word_proxy', 'table', 2, 2)",
+        "INSERT INTO paper_references (paper_id, ref_index, raw_text, title) "
+        f"VALUES ('{_PROCESSED}', 0, '[1] Ref', 'Ref')",
+    )
+
+
+def test_0005_creates_only_the_embedding_table_and_keeps_every_existing_row(
+    alembic_config: Config, test_db_url: URL
+) -> None:
+    command.downgrade(alembic_config, "0004")
+    try:
+        _seed_day6_rows(test_db_url)
+        before = _query(test_db_url, _DAY6_STATE_SQL)
+        assert len(before) == 6  # paper, page, section, 2 chunks, reference
+        tables_before = _tables(test_db_url)
+
+        command.upgrade(alembic_config, "0005")
+        assert _tables(test_db_url) == tables_before | {"paper_chunk_embeddings"}
+        assert _query(test_db_url, _DAY6_STATE_SQL) == before  # nothing rewritten, incl. updated_at
+        assert _query(test_db_url, "SELECT count(*) FROM paper_chunk_embeddings") == [(0,)]  # no backfill
+
+        _execute(
+            test_db_url,
+            "INSERT INTO paper_chunk_embeddings (chunk_id, embedding_config, status, embedding, input_token_count, "
+            f"input_sha256) VALUES ('{_CHUNK_A}', 'cfg', 'embedded', array_fill(0.1, ARRAY[384])::vector, 7, "
+            "repeat('a', 64))",
+        )
+        command.downgrade(alembic_config, "0004")
+        assert "paper_chunk_embeddings" not in _tables(test_db_url)
+        assert _query(test_db_url, _DAY6_STATE_SQL) == before  # downgrade drops only the embeddings
+        assert _query(test_db_url, "SELECT extname FROM pg_extension WHERE extname = 'vector'") == [("vector",)]
+    finally:
+        command.upgrade(alembic_config, "head")
+        _remove_seed(test_db_url)
+    assert _query(test_db_url, "SELECT version_num FROM alembic_version") == [(HEAD_REVISION,)]
+
+
+def test_0005_constraints_and_keys_exist(test_db_url: URL) -> None:
+    rows = _query(
+        test_db_url,
+        "SELECT conname, contype::text FROM pg_constraint WHERE conrelid = 'paper_chunk_embeddings'::regclass",
+    )
+    assert set(rows) == {
+        ("pk_paper_chunk_embeddings", "p"),
+        ("fk_paper_chunk_embeddings_chunk_id_paper_chunks", "f"),
+        ("ck_paper_chunk_embeddings_status_valid", "c"),
+        ("ck_paper_chunk_embeddings_reason_matches_status", "c"),
+        ("ck_paper_chunk_embeddings_vector_only_when_embedded", "c"),
+        ("ck_paper_chunk_embeddings_input_token_count_non_negative", "c"),
+        ("ck_paper_chunk_embeddings_embedded_has_token_count", "c"),
+        ("ck_paper_chunk_embeddings_too_long_has_token_count", "c"),
+        ("ck_paper_chunk_embeddings_empty_has_zero_tokens", "c"),
+        ("ck_paper_chunk_embeddings_input_sha256_hex", "c"),
+        ("ck_paper_chunk_embeddings_embedding_config_not_empty", "c"),
+        ("ck_paper_chunk_embeddings_attempts_positive", "c"),
+    }
+    fk = _query(
+        test_db_url,
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+        "WHERE conname = 'fk_paper_chunk_embeddings_chunk_id_paper_chunks'",
+    )
+    assert fk == [("FOREIGN KEY (chunk_id) REFERENCES paper_chunks(id) ON DELETE CASCADE",)]
+    # Approved: exact search on Day 7, so the primary key is the only index (no HNSW/IVFFlat).
+    indexes = _query(test_db_url, "SELECT indexname FROM pg_indexes WHERE tablename = 'paper_chunk_embeddings'")
+    assert indexes == [("pk_paper_chunk_embeddings",)]
+
+
+def test_every_constraint_matches_the_models_exactly(test_db_url: URL) -> None:
+    """`alembic check` does not compare CHECK constraints, so a CHECK edited in a model but not in
+    its migration (or the reverse) would go unnoticed. Build the schema from the models in a scratch
+    schema and compare every constraint definition with the migrated schema."""
+    import app.models  # noqa: F401  (registers every table)
+    from app.db.base import Base
+
+    sql = (
+        "SELECT c.relname, k.conname, replace(pg_get_constraintdef(k.oid), 'model_ddl.', '') FROM pg_constraint k "
+        "JOIN pg_class c ON c.oid = k.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = :schema AND c.relname <> 'alembic_version'"
+    )
+
+    async def run() -> tuple[set[tuple], set[tuple]]:
+        engine = create_async_engine(test_db_url, poolclass=NullPool)
+        try:
+            async with engine.begin() as conn:
+                assert (await conn.execute(text("SELECT current_database()"))).scalar_one().endswith("_test")
+                await conn.execute(text("DROP SCHEMA IF EXISTS model_ddl CASCADE"))
+                await conn.execute(text("CREATE SCHEMA model_ddl"))
+                await conn.run_sync(
+                    lambda sync: Base.metadata.create_all(
+                        sync.execution_options(schema_translate_map={None: "model_ddl"})
+                    )
+                )
+                migrated = {tuple(r) for r in (await conn.execute(text(sql), {"schema": "public"})).all()}
+                modelled = {tuple(r) for r in (await conn.execute(text(sql), {"schema": "model_ddl"})).all()}
+                await conn.execute(text("DROP SCHEMA model_ddl CASCADE"))
+                return migrated, modelled
+        finally:
+            await engine.dispose()
+
+    migrated, modelled = asyncio.run(run())
+    assert len(migrated) > 50
+    assert migrated == modelled

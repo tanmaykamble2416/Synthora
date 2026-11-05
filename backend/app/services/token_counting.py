@@ -12,8 +12,10 @@ only uses a tokenizer.json that already exists on disk (CHUNK_TOKENIZER_FILE), v
 `tokenizers` package. If either is missing, or the file cannot be loaded, extraction logs a
 warning and falls back to word_proxy, and the chunks are labelled word_proxy.
 
-Day 7 plugs in the embedding model's tokenizer (BAAI/bge-small-en-v1.5) and enforces its
-512-token input limit.
+Day 7: load_local_tokenizer() is the single place that opens a tokenizer.json. The chunk
+counter below and the embedding model (embedding_provider.py) both use it, so chunk sizes and
+the model's 512-token input check always see the same tokens. Unlike the counter, the embedding
+model never falls back to word_proxy: it fails closed (TokenizerUnavailableError).
 """
 
 import logging
@@ -21,9 +23,12 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from app.services.pdf_text_cleaner import count_words
+
+if TYPE_CHECKING:
+    from tokenizers import Tokenizer
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +71,38 @@ class TokenizerCounter:
         return len(self.encode(text))
 
 
+class TokenizerUnavailableError(Exception):
+    """A local tokenizer.json could not be used. reason: missing_file | package_missing | unreadable."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+def load_local_tokenizer(tokenizer_file: Path | str) -> "Tokenizer":
+    """Open a local tokenizer.json (never downloads), with truncation and padding switched off.
+
+    A model's tokenizer.json may enable truncation (e.g. at 512) or padding. Either would make
+    counts wrong: truncation caps them, so an over-long text would look like it fits, and
+    padding inflates them. Every count must see the exact, full length.
+    """
+    path = Path(tokenizer_file)
+    if not path.is_file():
+        raise TokenizerUnavailableError("missing_file", "the tokenizer file does not exist")
+    try:
+        from tokenizers import Tokenizer  # optional for extraction, required for embeddings (Day 7)
+    except ImportError as exc:
+        raise TokenizerUnavailableError("package_missing", "the 'tokenizers' package is not installed") from exc
+    try:
+        tokenizer = Tokenizer.from_file(str(path))
+    except Exception as exc:  # corrupt or incompatible file
+        message = f"the tokenizer file could not be loaded ({type(exc).__name__})"
+        raise TokenizerUnavailableError("unreadable", message) from exc
+    tokenizer.no_truncation()
+    tokenizer.no_padding()
+    return tokenizer
+
+
 def load_token_counter(mode: str, tokenizer_file: Path | None, tokenizer_name: str) -> TokenCounter:
     """The configured counter, or WORD_PROXY when a tokenizer is not available locally."""
     if mode == WORD_PROXY_METHOD:
@@ -76,17 +113,19 @@ def load_token_counter(mode: str, tokenizer_file: Path | None, tokenizer_name: s
 @lru_cache(maxsize=4)
 def _load_tokenizer_counter(tokenizer_file: str | None, tokenizer_name: str) -> TokenCounter:
     # Loaded once per process and reused (lru_cache), never per chunk or per request.
-    if not tokenizer_file or not Path(tokenizer_file).is_file():
+    # Extraction must never fail because of the tokenizer, so every problem falls back to word_proxy.
+    if not tokenizer_file:
         logger.warning("CHUNK_TOKEN_COUNTER=tokenizer but CHUNK_TOKENIZER_FILE is not an existing file; using word_proxy")
         return WORD_PROXY
     try:
-        from tokenizers import Tokenizer  # optional dependency (Day 7 adds it)
-    except ImportError:
-        logger.warning("CHUNK_TOKEN_COUNTER=tokenizer but the 'tokenizers' package is not installed; using word_proxy")
-        return WORD_PROXY
-    try:
-        tokenizer = Tokenizer.from_file(tokenizer_file)
-    except Exception as exc:  # a corrupt or incompatible file must not break extraction
-        logger.warning("Could not load the tokenizer file (%s); using word_proxy", type(exc).__name__)
+        tokenizer = load_local_tokenizer(tokenizer_file)
+    except TokenizerUnavailableError as exc:
+        messages = {
+            "missing_file": "CHUNK_TOKEN_COUNTER=tokenizer but CHUNK_TOKENIZER_FILE is not an existing file; "
+            "using word_proxy",
+            "package_missing": "CHUNK_TOKEN_COUNTER=tokenizer but the 'tokenizers' package is not installed; "
+            "using word_proxy",
+        }
+        logger.warning(messages.get(exc.reason, f"Could not load the tokenizer file ({exc}); using word_proxy"))
         return WORD_PROXY
     return TokenizerCounter(name=tokenizer_name, encode=lambda text: tokenizer.encode(text, add_special_tokens=False).ids)

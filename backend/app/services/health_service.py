@@ -6,8 +6,14 @@ import time
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from app.core.exceptions import DatabaseUnavailableError, ExtensionMissingError, GrobidUnavailableError
-from app.schemas.health import DatabaseHealthResponse, GrobidHealthResponse
+from app.core.exceptions import (
+    DatabaseUnavailableError,
+    EmbeddingUnavailableError,
+    ExtensionMissingError,
+    GrobidUnavailableError,
+)
+from app.schemas.health import DatabaseHealthResponse, EmbeddingHealthResponse, GrobidHealthResponse
+from app.services.embedding_provider import EmbeddingProviderHolder
 from app.services.grobid_client import GrobidClient
 
 logger = logging.getLogger(__name__)
@@ -66,3 +72,27 @@ async def check_grobid(client: GrobidClient | None) -> GrobidHealthResponse:
             "GROBID is enabled but not reachable; extraction falls back to page-based chunks."
         )
     return GrobidHealthResponse(status="ok", latency_ms=latency_ms)
+
+
+def check_embeddings(holder: EmbeddingProviderHolder) -> EmbeddingHealthResponse:
+    """Cheap: never loads or hashes the model. Raises EmbeddingUnavailableError (503) when the
+    pinned files are missing or the last load attempt in this process failed."""
+    if not holder.loaded:
+        if not holder.files_present():
+            raise EmbeddingUnavailableError(
+                "Embedding model files are not installed (see EMBEDDING_MODEL_DIR); "
+                "upload and extraction are not affected."
+            )
+        if holder.last_error is not None:
+            raise EmbeddingUnavailableError(f"Embedding model could not be loaded ({holder.last_error.code}).")
+    spec = holder.spec
+    return EmbeddingHealthResponse(
+        status="ok",
+        model=spec.name,
+        revision=spec.revision,
+        dimension=spec.dimension,
+        max_input_tokens=spec.max_input_tokens,
+        pooling=spec.pooling,
+        embedding_config=spec.config_key,
+        loaded=holder.loaded,
+    )

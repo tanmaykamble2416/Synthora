@@ -103,6 +103,21 @@ class Settings(BaseSettings):
     # Label stored as token_count_method = "tokenizer:<name>".
     chunk_tokenizer_name: str = Field(default="BAAI/bge-small-en-v1.5", pattern=r"^[A-Za-z0-9._@/\-]{1,50}$")
 
+    # --- Embeddings (Day 7) ---
+    # Folder holding the pinned BAAI/bge-small-en-v1.5 files (onnx/model.onnx, tokenizer.json).
+    # Relative paths are resolved against the PROJECT ROOT. Files are never downloaded at
+    # runtime; if they are missing, embedding features answer 503 and nothing else is affected.
+    embedding_model_dir: Path = Path("backend/models/bge-small-en-v1.5")
+    # Chunks per model call. Larger batches are faster per chunk but use more memory.
+    embedding_batch_size: int = Field(default=16, ge=1, le=128)
+    # Prepended to search queries only (never to stored passages), as recommended for BGE
+    # retrieval. Empty string disables it.
+    embedding_query_instruction: str = Field(
+        default="Represent this sentence for searching relevant passages: ", max_length=200
+    )
+    # ONNX Runtime intra-op threads; unset = ONNX Runtime's default (all physical cores).
+    embedding_num_threads: int | None = Field(default=None, ge=1, le=64)
+
     @field_validator("grobid_url")
     @classmethod
     def _validate_grobid_url(cls, value: str) -> str:
@@ -167,6 +182,13 @@ class Settings(BaseSettings):
         if not root.is_absolute():
             root = PROJECT_ROOT / root
         return root.resolve()
+
+    @property
+    def embedding_model_path(self) -> Path:
+        path = self.embedding_model_dir.expanduser()
+        if not path.is_absolute():
+            path = PROJECT_ROOT / path
+        return path.resolve()
 
     @property
     def max_upload_bytes(self) -> int:

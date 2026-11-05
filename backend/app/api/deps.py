@@ -2,7 +2,7 @@
 
 from typing import Annotated
 
-from fastapi import Depends
+from fastapi import Depends, Request
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -12,6 +12,7 @@ from app.core.security import INVALID_TOKEN_MESSAGE, decode_access_token
 from app.db.session import get_db_session
 from app.models.user import User
 from app.repositories.user_repository import UserRepository
+from app.services.embedding_provider import EmbeddingProviderHolder
 from app.services.grobid_client import GrobidClient
 from app.services.storage_service import StorageService
 
@@ -56,3 +57,11 @@ def get_grobid_client(settings: SettingsDep) -> GrobidClient | None:
 
 
 GrobidDep = Annotated[GrobidClient | None, Depends(get_grobid_client)]
+
+
+def get_embedding_holder(request: Request) -> EmbeddingProviderHolder:
+    """The process-wide holder created in the app lifespan (the model loads on first use)."""
+    return request.app.state.embedding_holder
+
+
+EmbeddingHolderDep = Annotated[EmbeddingProviderHolder, Depends(get_embedding_holder)]

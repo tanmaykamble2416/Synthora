@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 from pydantic import ValidationError
 
@@ -187,3 +189,33 @@ def test_unknown_token_counter_is_rejected(value: str) -> None:
 def test_tokenizer_label_is_restricted(name: str) -> None:
     with pytest.raises(ValidationError):
         _settings(chunk_tokenizer_name=name)
+
+
+# --- Day 7: embeddings ---------------------------------------------------------------------------
+
+
+def test_embedding_defaults() -> None:
+    from app.core.config import PROJECT_ROOT
+
+    settings = _settings()
+    assert settings.embedding_model_dir == Path("backend/models/bge-small-en-v1.5")
+    assert settings.embedding_model_path == (PROJECT_ROOT / "backend" / "models" / "bge-small-en-v1.5").resolve()
+    assert settings.embedding_batch_size == 16
+    assert settings.embedding_query_instruction == "Represent this sentence for searching relevant passages: "
+    assert settings.embedding_num_threads is None
+
+
+def test_absolute_embedding_model_dir_is_kept(tmp_path: Path) -> None:
+    assert _settings(embedding_model_dir=tmp_path).embedding_model_path == tmp_path.resolve()
+
+
+@pytest.mark.parametrize(("field", "value"), [("embedding_batch_size", 0), ("embedding_batch_size", 129),
+                                              ("embedding_num_threads", 0), ("embedding_num_threads", 65),
+                                              ("embedding_query_instruction", "x" * 201)])
+def test_embedding_settings_are_bounded(field: str, value: object) -> None:
+    with pytest.raises(ValidationError):
+        _settings(**{field: value})
+
+
+def test_query_instruction_can_be_disabled() -> None:
+    assert _settings(embedding_query_instruction="").embedding_query_instruction == ""

@@ -5,11 +5,11 @@ import uuid
 
 import pytest
 from sqlalchemy import func, select, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.errors import violated_constraint
-from app.models import Paper, PaperChunk, PaperSection, User, Workspace
+from app.models import Paper, PaperChunk, PaperChunkEmbedding, PaperSection, User, Workspace
 
 
 def _sha(seed: str) -> str:
@@ -376,3 +376,152 @@ async def test_chunk_without_token_count_method_is_rejected(db_session: AsyncSes
         )
     assert "token_count_method" in str(exc_info.value.orig)
     await db_session.rollback()
+
+
+# --- Day 7: paper_chunk_embeddings ------------------------------------------------------------
+# NULL cases are included on purpose (a CHECK that evaluates to NULL passes).
+
+_VEC = [0.05] * 384
+
+
+def _embedding(chunk: PaperChunk, **overrides) -> PaperChunkEmbedding:
+    values = dict(
+        chunk_id=chunk.id,
+        embedding_config="bge-small-en-v1.5@5c38ec7:text-v1",
+        status="embedded",
+        reason=None,
+        embedding=_VEC,
+        input_token_count=12,
+        input_sha256=_sha("chunk text"),
+    )
+    values.update(overrides)
+    return PaperChunkEmbedding(**values)
+
+
+async def _stored_chunk(session: AsyncSession) -> PaperChunk:
+    owner = await _user(session)
+    paper = await _paper(session, await _workspace(session, owner))
+    chunk = _chunk(paper)
+    session.add(chunk)
+    await session.flush()
+    return chunk
+
+
+@pytest.mark.parametrize(
+    ("overrides", "constraint"),
+    [
+        # An unknown status also breaks the status/reason and status/vector rules; any of them may report.
+        (
+            {"status": "done"},
+            (
+                "ck_paper_chunk_embeddings_status_valid",
+                "ck_paper_chunk_embeddings_reason_matches_status",
+                "ck_paper_chunk_embeddings_vector_only_when_embedded",
+            ),
+        ),
+        ({"reason": "too_long"}, "ck_paper_chunk_embeddings_reason_matches_status"),
+        ({"status": "skipped", "embedding": None, "reason": None}, "ck_paper_chunk_embeddings_reason_matches_status"),
+        ({"status": "skipped", "embedding": None, "reason": "model_error"},
+         "ck_paper_chunk_embeddings_reason_matches_status"),
+        ({"status": "failed", "embedding": None, "reason": None}, "ck_paper_chunk_embeddings_reason_matches_status"),
+        ({"status": "failed", "embedding": None, "reason": "empty", "input_token_count": 0},
+         "ck_paper_chunk_embeddings_reason_matches_status"),
+        ({"embedding": None}, "ck_paper_chunk_embeddings_vector_only_when_embedded"),
+        ({"status": "failed", "reason": "model_error"}, "ck_paper_chunk_embeddings_vector_only_when_embedded"),
+        ({"input_token_count": None}, "ck_paper_chunk_embeddings_embedded_has_token_count"),
+        ({"input_token_count": 0}, "ck_paper_chunk_embeddings_embedded_has_token_count"),
+        ({"status": "failed", "reason": "model_error", "embedding": None, "input_token_count": -1},
+         "ck_paper_chunk_embeddings_input_token_count_non_negative"),
+        ({"status": "skipped", "reason": "too_long", "embedding": None, "input_token_count": None},
+         "ck_paper_chunk_embeddings_too_long_has_token_count"),
+        ({"status": "skipped", "reason": "too_long", "embedding": None, "input_token_count": 0},
+         "ck_paper_chunk_embeddings_too_long_has_token_count"),
+        ({"status": "skipped", "reason": "empty", "embedding": None, "input_token_count": None},
+         "ck_paper_chunk_embeddings_empty_has_zero_tokens"),
+        ({"status": "skipped", "reason": "empty", "embedding": None, "input_token_count": 2},
+         "ck_paper_chunk_embeddings_empty_has_zero_tokens"),
+        ({"input_sha256": "A" * 64}, "ck_paper_chunk_embeddings_input_sha256_hex"),
+        ({"embedding_config": ""}, "ck_paper_chunk_embeddings_embedding_config_not_empty"),
+        ({"attempts": 0}, "ck_paper_chunk_embeddings_attempts_positive"),
+    ],
+)
+async def test_embedding_check_constraints(
+    db_session: AsyncSession, overrides: dict, constraint: str | tuple[str, ...]
+) -> None:
+    chunk = await _stored_chunk(db_session)
+    db_session.add(_embedding(chunk, **overrides))
+    with pytest.raises(IntegrityError) as exc_info:
+        await db_session.flush()
+    expected = constraint if isinstance(constraint, tuple) else (constraint,)
+    assert violated_constraint(exc_info.value) in expected
+    await db_session.rollback()
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        {"status": "skipped", "reason": "too_long", "embedding": None, "input_token_count": 513},
+        {"status": "skipped", "reason": "empty", "embedding": None, "input_token_count": 0},
+        {"status": "failed", "reason": "model_error", "embedding": None, "input_token_count": None},
+        {"status": "failed", "reason": "invalid_output", "embedding": None, "input_token_count": 40},
+    ],
+)
+async def test_valid_embedding_rows_are_accepted(db_session: AsyncSession, overrides: dict) -> None:
+    chunk = await _stored_chunk(db_session)
+    db_session.add(_embedding(chunk, **overrides))
+    await db_session.commit()
+    row = (await db_session.execute(select(PaperChunkEmbedding))).scalar_one()
+    assert row.attempts == 1
+    if row.status == "embedded":
+        assert len(row.embedding) == 384
+
+
+@pytest.mark.parametrize(
+    ("vector", "message"),
+    [([0.1] * 383, "expected 384 dimensions"), ([0.1] * 385, "expected 384 dimensions"),
+     ([float("nan")] + [0.1] * 383, "NaN not allowed"), ([float("inf")] + [0.1] * 383, "infinite value")],
+)
+async def test_database_rejects_wrong_dimension_and_non_finite_vectors(
+    db_session: AsyncSession, vector: list[float], message: str
+) -> None:
+    chunk = await _stored_chunk(db_session)
+    db_session.add(_embedding(chunk, embedding=vector))
+    with pytest.raises(DBAPIError) as exc_info:
+        await db_session.flush()
+    assert message in str(exc_info.value)
+    await db_session.rollback()
+
+
+async def test_one_row_per_chunk_and_config(db_session: AsyncSession) -> None:
+    chunk = await _stored_chunk(db_session)
+    db_session.add(_embedding(chunk))
+    await db_session.commit()
+    db_session.add(_embedding(chunk, embedding_config="other-model@abc:text-v1"))  # another config is fine
+    await db_session.commit()
+    await _expect_violation(db_session, _embedding(chunk), "pk_paper_chunk_embeddings")
+
+
+async def test_deleting_chunks_cascades_to_embeddings_but_not_the_reverse(db_session: AsyncSession) -> None:
+    owner = await _user(db_session)
+    paper = await _paper(db_session, await _workspace(db_session, owner))
+    kept, deleted = _chunk(paper, index=0, text="kept"), _chunk(paper, index=1, text="deleted")
+    db_session.add_all([kept, deleted])
+    await db_session.flush()
+    db_session.add_all([_embedding(kept), _embedding(deleted)])
+    await db_session.commit()
+
+    await db_session.execute(text("DELETE FROM paper_chunk_embeddings WHERE chunk_id = :id"), {"id": kept.id})
+    await db_session.execute(text("DELETE FROM paper_chunks WHERE id = :id"), {"id": deleted.id})
+    await db_session.commit()
+
+    chunks = (await db_session.execute(select(PaperChunk.id, PaperChunk.text))).all()
+    assert chunks == [(kept.id, "kept")]  # deleting an embedding never touches its chunk
+    assert (await db_session.execute(select(func.count()).select_from(PaperChunkEmbedding))).scalar_one() == 0
+
+    db_session.add(_embedding(kept))
+    await db_session.commit()
+    await db_session.execute(text("DELETE FROM users WHERE id = :id"), {"id": owner.id})
+    await db_session.commit()
+    for model in (PaperChunk, PaperChunkEmbedding):
+        assert (await db_session.execute(select(func.count()).select_from(model))).scalar_one() == 0

@@ -45,6 +45,14 @@ class GrobidUnavailableError(AppError):
     code = "GROBID_UNAVAILABLE"
 
 
+class EmbeddingUnavailableError(AppError):
+    """The local embedding model cannot be used (files missing, checksum mismatch, runtime missing).
+    Only embedding features are affected; upload and extraction keep working."""
+
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    code = "EMBEDDING_MODEL_UNAVAILABLE"
+
+
 class AuthenticationError(AppError):
     """Missing/invalid/expired token or bad login. Message is intentionally generic."""
 

@@ -6,9 +6,9 @@ Tagline: Intelligence Beyond Papers.
 
 ## Session: Day 6 quality pass: headings, classification, tables, token counting (2026-11-04)
 
-**Status: implemented and verified in Claude's Linux sandbox. PENDING on Windows: apply files, tests, then
-migration 0004 ONLY after your explicit approval (backup gate first). Not committed, not pushed.
-Day 7 (embeddings) stays paused until this pass is accepted.**
+**Status: COMPLETE. Verified on Windows (2026-11-04): full DB suite 816 passed, 4 skipped; live GROBID
+tests 2 passed; migration 0004 applied (`alembic current` = `0004 (head)`). Committed together with Day 6 as
+`31bad3c` ("feat: complete Day 6 document structure extraction") and pushed to `feature/day6-structure`.**
 
 ### 1. Issues, evidence and root causes (from your paper's real TEI + PDF, 06bdf9b0…)
 | Issue | Evidence | Root cause |
@@ -62,7 +62,7 @@ tests: `unit/test_tei_parser.py`, `unit/test_chunker.py`, `unit/test_pdf_extract
 - GROBID de-hyphenation (`dataintensive`) is GROBID's text; the paper's duplicate motivation paragraph exists in the source PDF.
 - Sizes are still words by default until Day 7 plugs in the bge tokenizer.
 
-### 7. Test results (Claude's sandbox; NOT yet your machine)
+### 7. Test results (Claude's sandbox)
 - `RUN_DB_TESTS=1 python -m pytest`: **816 passed, 4 skipped** in 138.0 s (skips: 2 opt-in live GROBID tests, 2 tests needing the optional `tokenizers` package). Day 6 baseline: 701 passed, 2 skipped.
 - `python -m pytest` (no DB): **462 passed, 358 skipped**. `python -m compileall app alembic` OK. `alembic check` on the test DB at head `0004`: clean.
 - Token-counter tests with `tokenizers` installed (throwaway venv): 11/11 passed (2 of them skip without the package).
@@ -70,23 +70,27 @@ tests: `unit/test_tei_parser.py`, `unit/test_chunker.py`, `unit/test_pdf_extract
 - Original Day 6 mutation checks re-run on the new code: **31/31 killed**. 1 survivor on the first re-run (`chunker may exceed max_words`): the new joined-text refit masked it; a new test (`test_packing_respects_max_before_the_refit_safety_net`) now requires the packer itself to stop at the maximum.
 - **Real paper** (your PDF + TEI through the real API in the sandbox): sections 17 → **23** (matches the printed outline: I–VIII with A–E subsections, plus Abstract/Acknowledgment); chunks 29 → **32**, incl. **2 table chunks**; max chunk 358 words; no duplicate chunks. Word integrity: no source word lost; newly kept: 2 captions, formula (5). Pages verified for 30/32 chunks (the 2 table chunks have different cell order). Repair report: captions_split 3, equations_demoted 2, titles_recovered 2, numbers_recovered 6, fragments_removed 3, trapped_headings 8, table_blocks 2, figures_placed 2, captions_marked 2.
 
+### 7a. Windows verification (reported by you)
+- `RUN_DB_TESTS=1 python -m pytest`: **816 passed, 4 skipped** (same as the sandbox).
+- Live GROBID tests (`RUN_GROBID_TESTS=1`): **2 passed**.
+- Migration 0004 applied to the development database: `alembic current` = `0004 (head)`.
+- Paper `06bdf9b0…` now has 23 sections, 32 chunks (2 of them table chunks) and 11 references.
+
 ### 8. Does your paper need reprocessing?
 Only to get the improved structure. Nothing is re-extracted automatically. After 0004 is applied, `POST /papers/{id}/extract`
 replaces sections/chunks atomically in T2; if it fails, keep-last-good leaves the current data in place. Manually edited
 metadata is never overwritten (fill-only-NULL).
 
 ### 9. Exact next development milestone
-Windows: apply the delivery ZIP + verify the manifest → tests without DB → **(after your approval) backup gate →
-`alembic upgrade head` (expect `0004`) → `alembic check`** → tests with DB → optional re-extraction of the paper and
-the section/chunk check. Then review and commit; then resume Day 7 Phase B.
+Done. Next: Day 7 (embeddings and semantic search) on branch `feature/day7-vector-search`, created from `31bad3c`.
 
 ---
 
 ## Session: Day 6: Document structure, GROBID, chunking (2026-11-03)
 
-**Status: implemented and verified in Claude's Linux sandbox on branch `feature/day6-structure`.
-PENDING: backup + migration 0003 + tests + real-paper check on Windows (done by you). Day 6 is not
-complete until that passes. Not committed, not pushed, not merged.**
+**Status: COMPLETE. Verified on Windows together with the quality pass above (816 passed, 4 skipped; live
+GROBID 2 passed; migrations 0003 and 0004 applied). Committed as `31bad3c` and pushed to
+`feature/day6-structure` (not merged into `main`).**
 
 ### 1. Completed tasks
 - **GROBID integration (optional, never decides success):**

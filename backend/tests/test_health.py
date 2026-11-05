@@ -94,3 +94,69 @@ def test_openapi_documents_health_routes(client: TestClient) -> None:
     paths = client.get("/openapi.json").json()["paths"]
     assert "/api/v1/health" in paths
     assert "/api/v1/health/db" in paths
+
+
+# --- Day 7: embedding model health (never loads the model) ------------------------------------
+
+
+def test_embedding_health_is_503_when_the_model_is_not_installed(client: TestClient) -> None:
+    response = client.get("/api/v1/health/embeddings")
+    assert response.status_code == 503
+    body = response.json()
+    assert body["error"]["code"] == "EMBEDDING_MODEL_UNAVAILABLE"
+    assert "no-embedding-model" not in response.text  # the local folder path is never shown
+
+
+def test_embedding_health_reports_the_pinned_model_without_loading_it(
+    client: TestClient, app: FastAPI, tmp_path
+) -> None:
+    from app.services.embedding_provider import EmbeddingProviderHolder
+
+    (tmp_path / "onnx").mkdir()
+    (tmp_path / "onnx" / "model.onnx").write_bytes(b"x")
+    (tmp_path / "tokenizer.json").write_text("{}")
+    loads = []
+    holder = EmbeddingProviderHolder.from_settings(tmp_path, num_threads=None, query_instruction="")
+    holder._loader = lambda: loads.append(1)  # must never be called by the health check
+    app.state.embedding_holder = holder
+
+    response = client.get("/api/v1/health/embeddings")
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "ok",
+        "model": "BAAI/bge-small-en-v1.5",
+        "revision": "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a",
+        "dimension": 384,
+        "max_input_tokens": 512,
+        "pooling": "cls",
+        "embedding_config": "bge-small-en-v1.5@5c38ec7:text-v1",
+        "loaded": False,
+    }
+    assert loads == []
+
+
+def test_embedding_health_is_503_after_a_failed_load(client: TestClient, app: FastAPI, tmp_path) -> None:
+    from app.services.embedding_provider import EmbeddingModelUnavailable, EmbeddingProviderHolder
+
+    (tmp_path / "onnx").mkdir()
+    (tmp_path / "onnx" / "model.onnx").write_bytes(b"x")
+    (tmp_path / "tokenizer.json").write_text("{}")
+    holder = EmbeddingProviderHolder.from_settings(tmp_path, num_threads=None, query_instruction="")
+    holder.last_error = EmbeddingModelUnavailable("checksum_mismatch", "model.onnx does not match")
+    app.state.embedding_holder = holder
+
+    response = client.get("/api/v1/health/embeddings")
+    assert response.status_code == 503
+    assert "checksum_mismatch" in response.json()["error"]["message"]
+
+
+def test_liveness_and_startup_do_not_depend_on_the_embedding_model(client: TestClient, app: FastAPI) -> None:
+    assert client.get("/api/v1/health").status_code == 200
+    assert app.state.embedding_holder.loaded is False
+
+
+def test_unit_tests_never_see_the_developers_real_model(app: FastAPI) -> None:
+    from app.core.config import PROJECT_ROOT, get_settings
+
+    path = get_settings().embedding_model_path
+    assert not path.is_relative_to(PROJECT_ROOT)  # an isolated temporary folder, not backend/models/

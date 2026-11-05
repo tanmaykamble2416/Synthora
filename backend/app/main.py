@@ -12,6 +12,7 @@ from app.core.config import get_settings
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging
 from app.db.session import create_db_engine, create_session_factory
+from app.services.embedding_provider import EmbeddingProviderHolder
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +23,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     engine = create_db_engine(settings)
     app.state.engine = engine
     app.state.session_factory = create_session_factory(engine)
+    # Created, NOT loaded: the model loads on first use, so startup never depends on it.
+    app.state.embedding_holder = EmbeddingProviderHolder.from_settings(
+        settings.embedding_model_path,
+        num_threads=settings.embedding_num_threads,
+        query_instruction=settings.embedding_query_instruction,
+    )
     # Note: we do not fail startup if the DB is down. The engine connects lazily;
     # /api/v1/health/db reports readiness. This keeps the API debuggable.
     logger.info(

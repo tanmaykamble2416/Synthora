@@ -68,3 +68,7 @@ out/
 
 # Local database backups
 *.dump
+
+# Local AI models (Day 7). Anchored on purpose: a bare 'models/' would also ignore the
+# source package backend/app/models/ (e.g. paper_chunk_embedding.py).
+/backend/models/

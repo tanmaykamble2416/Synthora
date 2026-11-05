@@ -55,6 +55,8 @@ def unit_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
         monkeypatch.setenv(key, value)
     # Never let a test touch the real storage directory.
     monkeypatch.setenv("PAPER_STORAGE_DIR", str(tmp_path / "paper-storage"))
+    # Nor the developer's real embedding model (Day 7): unit tests see "model not installed".
+    monkeypatch.setenv("EMBEDDING_MODEL_DIR", str(tmp_path / "no-embedding-model"))
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()
