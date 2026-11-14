@@ -219,3 +219,15 @@ def test_embedding_settings_are_bounded(field: str, value: object) -> None:
 
 def test_query_instruction_can_be_disabled() -> None:
     assert _settings(embedding_query_instruction="").embedding_query_instruction == ""
+
+
+def test_embedding_max_attempts_default_and_bounds() -> None:
+    from app.core.config import EMBEDDING_MAX_ATTEMPTS_DEFAULT, EMBEDDING_MAX_ATTEMPTS_MAX, EMBEDDING_MAX_ATTEMPTS_MIN
+
+    assert (EMBEDDING_MAX_ATTEMPTS_MIN, EMBEDDING_MAX_ATTEMPTS_DEFAULT, EMBEDDING_MAX_ATTEMPTS_MAX) == (1, 3, 10)
+    assert _settings().embedding_max_attempts == 3
+    assert _settings(embedding_max_attempts=1).embedding_max_attempts == 1
+    assert _settings(embedding_max_attempts=10).embedding_max_attempts == 10
+    for bad in (0, 11):
+        with pytest.raises(ValidationError):
+            _settings(embedding_max_attempts=bad)

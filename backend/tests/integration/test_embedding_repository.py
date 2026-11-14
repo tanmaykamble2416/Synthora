@@ -315,3 +315,102 @@ def test_pending_chunk_is_a_plain_value_object() -> None:
     chunk = PendingChunk(uuid.uuid4(), uuid.uuid4(), 0, "t")
     with pytest.raises(AttributeError):
         chunk.text = "changed"  # type: ignore[misc]
+
+
+# --- E3: bounded retries (max_attempts) ------------------------------------------------------------
+
+
+async def test_pending_batch_max_attempts_boundary_and_none_keeps_the_old_behaviour(db_session: AsyncSession) -> None:
+    paper = await _paper(db_session)
+    chunks = await _chunks(db_session, paper, ["one try", "two tries", "three tries", "skipped", "done", "new"])
+    repo = EmbeddingRepository(db_session)
+    await repo.save_results(
+        CONFIG,
+        [
+            _failed(chunks[0]), _failed(chunks[1]), _failed(chunks[2]),
+            EmbeddingRecord(chunks[3].id, "skipped", "too_long", None, 600, input_sha256("skipped")),
+            _embedded(chunks[4]),
+        ],
+    )
+    await db_session.commit()
+    for chunk, attempts in ((chunks[1], 2), (chunks[2], 3)):
+        await db_session.execute(
+            update(PaperChunkEmbedding).where(PaperChunkEmbedding.chunk_id == chunk.id).values(attempts=attempts)
+        )
+    await db_session.commit()
+
+    async def pending(**kwargs) -> list[str]:
+        return [p.text for p in await repo.pending_batch(CONFIG, limit=50, **kwargs)]
+
+    # attempts < max_attempts only; skipped and embedded rows are never pending, with or without a limit.
+    assert await pending(max_attempts=3) == ["one try", "two tries", "new"]
+    assert await pending(max_attempts=2) == ["one try", "new"]
+    assert await pending(max_attempts=1) == ["new"]
+    assert await pending(max_attempts=10) == ["one try", "two tries", "three tries", "new"]
+    assert await pending() == await pending(max_attempts=None) == ["one try", "two tries", "three tries", "new"]
+    with pytest.raises(ValueError, match="max_attempts"):
+        await pending(max_attempts=0)
+
+
+# --- E6: deleting exhausted rows (reset) -----------------------------------------------------------
+
+
+async def test_delete_exhausted_deletes_only_exhausted_rows_of_that_paper_owner_and_config(
+    db_session: AsyncSession,
+) -> None:
+    paper = await _paper(db_session)
+    owner = await _owner_of(db_session, paper)
+    chunks = await _chunks(db_session, paper, ["at limit", "over limit", "attempts left", "skipped", "done"])
+    stranger_paper = await _paper(db_session, email="s@example.com")
+    (strangers_chunk,) = await _chunks(db_session, stranger_paper, ["stranger's exhausted"])
+    repo = EmbeddingRepository(db_session)
+    await repo.save_results(
+        CONFIG,
+        [
+            _failed(chunks[0]), _failed(chunks[1]), _failed(chunks[2]),
+            EmbeddingRecord(chunks[3].id, "skipped", "too_long", None, 600, input_sha256("skipped")),
+            _embedded(chunks[4]),
+            _failed(strangers_chunk),
+        ],
+    )
+    await repo.save_results("other-model@0000000:text-v1", [_failed(chunks[0])])  # another configuration
+    await db_session.commit()
+    attempts = {chunks[0].id: 3, chunks[1].id: 5, chunks[2].id: 2, chunks[3].id: 3, chunks[4].id: 3,
+                strangers_chunk.id: 3}
+    # By chunk id, so the other configuration's row is exhausted too (3): it must survive.
+    # Skipped/embedded rows get attempts 3 as well: only status 'failed' may match.
+    for chunk_id, value in attempts.items():
+        await db_session.execute(update(PaperChunkEmbedding).where(PaperChunkEmbedding.chunk_id == chunk_id)
+                                 .values(attempts=value))
+    await db_session.commit()
+
+    async def all_rows() -> set[tuple]:
+        db_session.expunge_all()
+        rows = await db_session.execute(
+            select(PaperChunkEmbedding.chunk_id, PaperChunkEmbedding.embedding_config, PaperChunkEmbedding.status,
+                   PaperChunkEmbedding.attempts)
+        )
+        return {tuple(r) for r in rows}
+
+    before, chunks_before = await all_rows(), await _chunk_state(db_session)
+
+    with pytest.raises(ValueError, match="max_attempts"):
+        await repo.delete_exhausted(CONFIG, paper_id=paper.id, owner_id=owner, max_attempts=0)
+    # Wrong owner, wrong paper id: nothing matches.
+    assert await repo.delete_exhausted(CONFIG, paper_id=paper.id, owner_id=uuid.uuid4(), max_attempts=3) == 0
+    assert await repo.delete_exhausted(CONFIG, paper_id=uuid.uuid4(), owner_id=owner, max_attempts=3) == 0
+    assert await all_rows() == before
+
+    deleted = await repo.delete_exhausted(CONFIG, paper_id=paper.id, owner_id=owner, max_attempts=3)
+    await db_session.commit()
+    assert deleted == 2
+    assert before - await all_rows() == {(chunks[0].id, CONFIG, "failed", 3), (chunks[1].id, CONFIG, "failed", 5)}
+    assert await _chunk_state(db_session) == chunks_before  # paper_chunks untouched
+    # The boundary: with a higher limit, attempts 2 is not exhausted; with limit 2 it is.
+    assert await repo.delete_exhausted(CONFIG, paper_id=paper.id, owner_id=owner, max_attempts=3) == 0
+    assert await repo.delete_exhausted(CONFIG, paper_id=paper.id, owner_id=owner, max_attempts=2) == 1
+    await db_session.commit()
+    remaining = await all_rows()
+    assert (chunks[0].id, "other-model@0000000:text-v1", "failed", 3) in remaining  # other config kept
+    assert (strangers_chunk.id, CONFIG, "failed", 3) in remaining  # other owner's paper kept
+    assert {r[0] for r in remaining if r[1] == CONFIG} == {chunks[3].id, chunks[4].id, strangers_chunk.id}

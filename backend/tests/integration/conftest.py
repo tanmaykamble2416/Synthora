@@ -151,12 +151,18 @@ def build_api_client(
     monkeypatch.setenv("PAPER_STORAGE_DIR", str(storage_root))
     # Never reach a real GROBID unless a test opts in (tests inject a fake client instead).
     monkeypatch.setenv("GROBID_ENABLED", "false")
+    # Never load the developer's real embedding model (.env points at it): an empty, missing folder
+    # next to the per-test storage root. Embedding API tests install a fake model holder on top.
+    no_model_dir = storage_root.parent / "no-embedding-model"
+    monkeypatch.setenv("EMBEDDING_MODEL_DIR", str(no_model_dir))
     for key, value in extra_env.items():
         monkeypatch.setenv(key, value)
     get_settings.cache_clear()
     settings = get_settings()
     assert settings.postgres_db == test_db_name
     assert settings.paper_storage_root == storage_root
+    if "EMBEDDING_MODEL_DIR" not in extra_env:
+        assert settings.embedding_model_path == no_model_dir.resolve() and not no_model_dir.exists()
 
     from app.main import create_app
 

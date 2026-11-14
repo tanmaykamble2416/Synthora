@@ -1,10 +1,11 @@
 """Shared FastAPI dependencies: DB session, settings, paper storage and the authenticated user."""
 
+import uuid
 from typing import Annotated
 
 from fastapi import Depends, Request
 from fastapi.security import OAuth2PasswordBearer
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings, get_settings
 from app.core.exceptions import AuthenticationError
@@ -13,6 +14,7 @@ from app.db.session import get_db_session
 from app.models.user import User
 from app.repositories.user_repository import UserRepository
 from app.services.embedding_provider import EmbeddingProviderHolder
+from app.services.embedding_service import EmbeddingService
 from app.services.grobid_client import GrobidClient
 from app.services.storage_service import StorageService
 
@@ -42,6 +44,28 @@ async def get_current_user(
 CurrentUser = Annotated[User, Depends(get_current_user)]
 
 
+async def get_current_user_id_released(user: CurrentUser, session: DbSession) -> uuid.UUID:
+    """For long-running routes: authenticates exactly like CurrentUser (same token checks, same
+    inactive/deleted-user rejection), then COMMITS the request session's transaction, so the user
+    lookup does not stay 'idle in transaction' holding locks on users for the rest of the request.
+    Returns only the user's id (expire_on_commit=False keeps the loaded user readable regardless)."""
+    user_id = user.id
+    await session.commit()
+    return user_id
+
+
+ReleasedUserId = Annotated[uuid.UUID, Depends(get_current_user_id_released)]
+
+
+def get_session_factory(request: Request) -> async_sessionmaker[AsyncSession]:
+    """The process-wide session factory created in the app lifespan. Services that run their own
+    short transactions (the embedding coordinator) take this instead of the request session."""
+    return request.app.state.session_factory
+
+
+SessionFactoryDep = Annotated[async_sessionmaker[AsyncSession], Depends(get_session_factory)]
+
+
 def get_storage(settings: SettingsDep) -> StorageService:
     return StorageService(settings.paper_storage_root)
 
@@ -65,3 +89,14 @@ def get_embedding_holder(request: Request) -> EmbeddingProviderHolder:
 
 
 EmbeddingHolderDep = Annotated[EmbeddingProviderHolder, Depends(get_embedding_holder)]
+
+
+def get_embedding_service(
+    settings: SettingsDep, session_factory: SessionFactoryDep, holder: EmbeddingHolderDep
+) -> EmbeddingService:
+    """Cheap to build per request: it wraps the shared session factory and the process-wide model
+    holder (no new holder, no model load). Batch size and attempt limit come from the settings."""
+    return EmbeddingService.from_settings(settings, session_factory, holder)
+
+
+EmbeddingServiceDep = Annotated[EmbeddingService, Depends(get_embedding_service)]

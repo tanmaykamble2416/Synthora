@@ -17,6 +17,16 @@ JWT_SECRET_PLACEHOLDER_PREFIX = "change-me"
 # RFC 7518 §3.2: an HMAC key must be at least as long as the hash output.
 JWT_SECRET_MIN_BYTES = {"HS256": 32, "HS384": 48, "HS512": 64}
 
+# Chunks per embedding model call (Day 7). The single source of truth for the allowed range,
+# used by Settings.embedding_batch_size and by EmbeddingService.
+EMBEDDING_BATCH_SIZE_MIN = 1
+EMBEDDING_BATCH_SIZE_MAX = 128
+# Total embedding attempts per chunk before a 'failed' row counts as exhausted and is no longer
+# retried (Day 7, E3). Shared by Settings.embedding_max_attempts and EmbeddingService.
+EMBEDDING_MAX_ATTEMPTS_MIN = 1
+EMBEDDING_MAX_ATTEMPTS_MAX = 10
+EMBEDDING_MAX_ATTEMPTS_DEFAULT = 3
+
 
 class Settings(BaseSettings):
     """Typed settings. Real environment variables override values in .env."""
@@ -109,7 +119,12 @@ class Settings(BaseSettings):
     # runtime; if they are missing, embedding features answer 503 and nothing else is affected.
     embedding_model_dir: Path = Path("backend/models/bge-small-en-v1.5")
     # Chunks per model call. Larger batches are faster per chunk but use more memory.
-    embedding_batch_size: int = Field(default=16, ge=1, le=128)
+    embedding_batch_size: int = Field(default=16, ge=EMBEDDING_BATCH_SIZE_MIN, le=EMBEDDING_BATCH_SIZE_MAX)
+    # A chunk is tried at most this many times in total (first try included). A 'failed' row
+    # with attempts >= this value is exhausted: kept as 'failed', reported, never retried.
+    embedding_max_attempts: int = Field(
+        default=EMBEDDING_MAX_ATTEMPTS_DEFAULT, ge=EMBEDDING_MAX_ATTEMPTS_MIN, le=EMBEDDING_MAX_ATTEMPTS_MAX
+    )
     # Prepended to search queries only (never to stored passages), as recommended for BGE
     # retrieval. Empty string disables it.
     embedding_query_instruction: str = Field(

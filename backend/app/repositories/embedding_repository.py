@@ -19,7 +19,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from pgvector.sqlalchemy import VECTOR
-from sqlalchemy import CHAR, Integer, String, and_, cast, func, literal, or_, select, tuple_
+from sqlalchemy import CHAR, Integer, String, and_, cast, delete, func, literal, or_, select, tuple_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -127,13 +127,21 @@ class EmbeddingRepository:
         after: tuple[uuid.UUID, int] | None = None,
         paper_id: uuid.UUID | None = None,
         owner_id: uuid.UUID | None = None,
+        max_attempts: int | None = None,
     ) -> list[PendingChunk]:
         """Chunks of processed papers that have no row for this config, or a 'failed' row.
 
         Keyset-paginated by (paper_id, chunk_index), so a chunk that fails again is not
-        returned twice in one run. owner_id restricts to that user's papers (API); the CLI
-        backfill passes None.
+        returned twice in one run. paper_id and owner_id restrict the scope; the embedding
+        coordinator always passes both (there is no all-papers execution path). With
+        max_attempts, a 'failed' row is returned only while attempts < max_attempts (rows at the
+        limit are exhausted); None = no limit.
         """
+        retryable_failed = PaperChunkEmbedding.status == "failed"
+        if max_attempts is not None:
+            if max_attempts < 1:
+                raise ValueError("max_attempts must be at least 1")
+            retryable_failed = and_(retryable_failed, PaperChunkEmbedding.attempts < max_attempts)
         stmt = (
             select(PaperChunk.id, PaperChunk.paper_id, PaperChunk.chunk_index, PaperChunk.text)
             .join(Paper, Paper.id == PaperChunk.paper_id)
@@ -146,7 +154,7 @@ class EmbeddingRepository:
             )
             .where(
                 Paper.status == "processed",
-                or_(PaperChunkEmbedding.chunk_id.is_(None), PaperChunkEmbedding.status == "failed"),
+                or_(PaperChunkEmbedding.chunk_id.is_(None), retryable_failed),
             )
             .order_by(PaperChunk.paper_id, PaperChunk.chunk_index)
             .limit(limit)
@@ -212,6 +220,35 @@ class EmbeddingRepository:
             where=table.c.status != "embedded",  # never overwrite a valid embedding
         ).returning(table.c.chunk_id)
         return (await self._session.execute(stmt)).first() is not None
+
+    async def delete_exhausted(
+        self, embedding_config: str, *, paper_id: uuid.UUID, owner_id: uuid.UUID, max_attempts: int
+    ) -> int:
+        """Delete the EXHAUSTED rows of one of the owner's papers for one embedding configuration:
+        status 'failed' AND attempts >= max_attempts. Returns the number of rows deleted.
+
+        Nothing else matches: not 'embedded' or 'skipped' rows, not 'failed' rows with attempts
+        left, not other papers, owners or configurations, and never paper_chunks. The caller
+        commits (and holds the paper's embedding lock).
+        """
+        if max_attempts < 1:
+            raise ValueError("max_attempts must be at least 1")
+        table = PaperChunkEmbedding.__table__
+        owned_chunk_ids = select(PaperChunk.id).where(
+            PaperChunk.paper_id == paper_id,
+            PaperChunk.paper_id.in_(owned_paper_ids(owner_id)),
+        )
+        stmt = (
+            delete(table)
+            .where(
+                table.c.embedding_config == embedding_config,
+                table.c.status == "failed",
+                table.c.attempts >= max_attempts,
+                table.c.chunk_id.in_(owned_chunk_ids),
+            )
+            .returning(table.c.chunk_id)
+        )
+        return len((await self._session.execute(stmt)).all())
 
     async def _has_embedding(self, chunk_id: uuid.UUID, embedding_config: str) -> bool:
         stmt = select(PaperChunkEmbedding.chunk_id).where(
