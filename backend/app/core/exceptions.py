@@ -78,6 +78,14 @@ class ConflictError(AppError):
     code = "CONFLICT"
 
 
+class SearchQueryError(AppError):
+    """A search query that passed request validation but cannot be embedded (Day 8): longer than
+    the embedding model accepts (the search instruction counts too), or no tokens at all."""
+
+    status_code = status.HTTP_422_UNPROCESSABLE_CONTENT
+    code = "INVALID_SEARCH_QUERY"
+
+
 class PayloadTooLargeError(AppError):
     status_code = status.HTTP_413_CONTENT_TOO_LARGE
     code = "PAYLOAD_TOO_LARGE"

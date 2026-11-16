@@ -16,6 +16,7 @@ from app.repositories.user_repository import UserRepository
 from app.services.embedding_provider import EmbeddingProviderHolder
 from app.services.embedding_service import EmbeddingService
 from app.services.grobid_client import GrobidClient
+from app.services.retrieval_service import RetrievalService
 from app.services.storage_service import StorageService
 
 # auto_error=False: we raise our own AuthenticationError so the error shape is consistent.
@@ -100,3 +101,11 @@ def get_embedding_service(
 
 
 EmbeddingServiceDep = Annotated[EmbeddingService, Depends(get_embedding_service)]
+
+
+def get_retrieval_service(session_factory: SessionFactoryDep, holder: EmbeddingHolderDep) -> RetrievalService:
+    """Search (Day 8): the shared session factory and the process-wide model holder (no new model)."""
+    return RetrievalService(session_factory, holder)
+
+
+RetrievalServiceDep = Annotated[RetrievalService, Depends(get_retrieval_service)]
