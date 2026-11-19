@@ -231,3 +231,88 @@ def test_embedding_max_attempts_default_and_bounds() -> None:
     for bad in (0, 11):
         with pytest.raises(ValidationError):
             _settings(embedding_max_attempts=bad)
+
+
+# --- LLM and RAG settings (Day 9) ---------------------------------------------------------------------
+
+
+def test_llm_defaults_are_disabled_and_need_no_key() -> None:
+    settings = _settings()
+    assert (settings.llm_provider, settings.llm_base_url, settings.llm_model, settings.llm_api_key) == (
+        "disabled", "http://127.0.0.1:11434/v1", None, None
+    )
+    assert (settings.llm_temperature, settings.llm_max_output_tokens, settings.llm_timeout_seconds) == (0.1, 800, 60)
+    assert settings.rag_context_token_budget == 6000
+
+
+def test_an_enabled_provider_needs_a_model() -> None:
+    with pytest.raises(ValidationError, match="LLM_MODEL is required"):
+        _settings(llm_provider="openai_compatible")
+    assert _settings(llm_provider="openai_compatible", llm_model="llama3.1:8b").llm_model == "llama3.1:8b"
+    with pytest.raises(ValidationError):
+        _settings(llm_provider="anthropic", llm_model="x")
+
+
+@pytest.mark.parametrize(
+    "model", ["llama3.1:8b", "qwen2.5:7b-instruct-q4_K_M", "meta-llama/Llama-3.1-8B", "gpt-4o-mini"]
+)
+def test_model_names_that_are_accepted(model: str) -> None:
+    assert _settings(llm_model=model).llm_model == model
+
+
+@pytest.mark.parametrize("model", ["", "two words", "a;b", "x" * 201, "quote'd"])
+def test_model_names_that_are_rejected(model: str) -> None:
+    with pytest.raises(ValidationError):
+        _settings(llm_model=model)
+
+
+@pytest.mark.parametrize(
+    ("raw", "normalized"),
+    [
+        ("http://127.0.0.1:11434/v1/", "http://127.0.0.1:11434/v1"),
+        ("  https://api.example.com/v1  ", "https://api.example.com/v1"),
+        ("http://ollama:11434/v1", "http://ollama:11434/v1"),
+        ("https://gateway.example.com/openai/v1", "https://gateway.example.com/openai/v1"),
+    ],
+)
+def test_llm_base_url_is_normalized(raw: str, normalized: str) -> None:
+    assert _settings(llm_base_url=raw).llm_base_url == normalized
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["ftp://host/v1", "127.0.0.1:11434/v1", "http:///v1", "https://user:pw@api.example.com/v1",
+     "https://api.example.com/v1?key=abc", "https://api.example.com/v1#x", "http://host:99999/v1"],
+)
+def test_unsafe_or_malformed_llm_base_url_is_rejected(url: str) -> None:
+    with pytest.raises(ValidationError):
+        _settings(llm_base_url=url)
+
+
+def test_an_api_key_is_never_sent_over_plain_http_to_a_remote_host() -> None:
+    key = "sk-live-SECRET-value-123"
+    with pytest.raises(ValidationError) as caught:
+        _settings(llm_base_url="http://api.example.com/v1", llm_api_key=key)
+    assert "LLM_API_KEY may only be sent over https" in str(caught.value)
+    assert key not in str(caught.value)
+    for url in ("https://api.example.com/v1", "http://127.0.0.1:11434/v1", "http://localhost:11434/v1",
+                "http://[::1]:11434/v1"):
+        assert _settings(llm_base_url=url, llm_api_key=key).llm_api_key.get_secret_value() == key
+
+
+def test_an_empty_api_key_means_none_and_a_key_is_hidden() -> None:
+    assert _settings(llm_api_key="").llm_api_key is None
+    assert _settings(llm_api_key="   ").llm_api_key is None
+    settings = _settings(llm_base_url="https://api.example.com/v1", llm_api_key="sk-hidden-123")
+    assert "sk-hidden-123" not in repr(settings) and "sk-hidden-123" not in str(settings.llm_api_key)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"llm_temperature": -0.1}, {"llm_temperature": 2.1}, {"llm_temperature": float("nan")},
+     {"llm_max_output_tokens": 0}, {"llm_max_output_tokens": 8193}, {"llm_timeout_seconds": 0},
+     {"llm_timeout_seconds": 601}, {"rag_context_token_budget": 255}, {"rag_context_token_budget": 128_001}],
+)
+def test_llm_and_rag_limits_are_bounded(overrides: dict) -> None:
+    with pytest.raises(ValidationError):
+        _settings(**overrides)

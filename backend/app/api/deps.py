@@ -16,6 +16,8 @@ from app.repositories.user_repository import UserRepository
 from app.services.embedding_provider import EmbeddingProviderHolder
 from app.services.embedding_service import EmbeddingService
 from app.services.grobid_client import GrobidClient
+from app.services.llm_provider import LLMProvider, build_llm_provider
+from app.services.rag_service import RagService
 from app.services.retrieval_service import RetrievalService
 from app.services.storage_service import StorageService
 
@@ -109,3 +111,23 @@ def get_retrieval_service(session_factory: SessionFactoryDep, holder: EmbeddingH
 
 
 RetrievalServiceDep = Annotated[RetrievalService, Depends(get_retrieval_service)]
+
+
+def get_llm_provider(settings: SettingsDep) -> LLMProvider:
+    """RAG (Day 9): the configured LLM provider, built per request. Cheap: it keeps no connection open
+    (one HTTP client per generation), and LLM_PROVIDER=disabled (the default) never touches the network."""
+    return build_llm_provider(settings)
+
+
+LLMProviderDep = Annotated[LLMProvider, Depends(get_llm_provider)]
+
+
+def get_rag_service(
+    settings: SettingsDep, retriever: RetrievalServiceDep, llm: LLMProviderDep, holder: EmbeddingHolderDep
+) -> RagService:
+    """RAG (Day 9): Day 8 retrieval (ownership, filters) + the LLM provider; context budget from the
+    settings, tokens counted with the embedding model folder's pinned tokenizer (or the labelled estimate)."""
+    return RagService.from_settings(settings, retriever, llm, holder)
+
+
+RagServiceDep = Annotated[RagService, Depends(get_rag_service)]

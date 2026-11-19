@@ -1,5 +1,6 @@
 """Application configuration loaded from environment variables / the root .env file."""
 
+import ipaddress
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -26,6 +27,16 @@ EMBEDDING_BATCH_SIZE_MAX = 128
 EMBEDDING_MAX_ATTEMPTS_MIN = 1
 EMBEDDING_MAX_ATTEMPTS_MAX = 10
 EMBEDDING_MAX_ATTEMPTS_DEFAULT = 3
+
+
+def _is_loopback(host: str) -> bool:
+    """localhost, 127.0.0.0/8 or ::1: traffic that never leaves the machine (Day 9, LLM_API_KEY)."""
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 class Settings(BaseSettings):
@@ -133,6 +144,26 @@ class Settings(BaseSettings):
     # ONNX Runtime intra-op threads; unset = ONNX Runtime's default (all physical cores).
     embedding_num_threads: int | None = Field(default=None, ge=1, le=64)
 
+    # --- LLM generation (Day 9) ---
+    # disabled (default): no LLM is ever called. openai_compatible: an OpenAI-compatible Chat
+    # Completions API at LLM_BASE_URL, e.g. local Ollama at http://127.0.0.1:11434/v1 (no key),
+    # or a hosted provider over https with LLM_API_KEY. Nothing calls out unless configured.
+    llm_provider: Literal["disabled", "openai_compatible"] = "disabled"
+    llm_base_url: str = "http://127.0.0.1:11434/v1"
+    # Required when LLM_PROVIDER=openai_compatible, e.g. "llama3.1:8b" (Ollama) or a hosted model id.
+    llm_model: str | None = Field(default=None, pattern=r"^[A-Za-z0-9._:/@+\-]{1,200}$")
+    # Optional (local Ollama needs none). Sent only as a Bearer header; never logged.
+    llm_api_key: SecretStr | None = None
+    llm_temperature: float = Field(default=0.1, ge=0.0, le=2.0)
+    llm_max_output_tokens: int = Field(default=800, ge=1, le=8192)
+    # Total time allowed for one generation request (connect + send + wait + read).
+    llm_timeout_seconds: int = Field(default=60, ge=1, le=600)
+
+    # --- RAG (Day 9) ---
+    # Token budget for the retrieved passages placed in the prompt (independent of the 512-token
+    # embedding limit and of LLM_MAX_OUTPUT_TOKENS).
+    rag_context_token_budget: int = Field(default=6000, ge=256, le=128_000)
+
     @field_validator("grobid_url")
     @classmethod
     def _validate_grobid_url(cls, value: str) -> str:
@@ -148,6 +179,42 @@ class Settings(BaseSettings):
         except ValueError as exc:
             raise ValueError("GROBID_URL has an invalid port.") from exc
         return f"{parts.scheme}://{parts.netloc}"
+
+    @field_validator("llm_base_url")
+    @classmethod
+    def _validate_llm_base_url(cls, value: str) -> str:
+        parts = urlsplit(value.strip())
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise ValueError("LLM_BASE_URL must be an http(s) URL such as http://127.0.0.1:11434/v1.")
+        if parts.username or parts.password:
+            raise ValueError("LLM_BASE_URL must not contain credentials; use LLM_API_KEY.")
+        if parts.query or parts.fragment:
+            raise ValueError("LLM_BASE_URL must not contain a query or fragment.")
+        try:
+            parts.port  # noqa: B018 - raises ValueError for an out-of-range port
+        except ValueError as exc:
+            raise ValueError("LLM_BASE_URL has an invalid port.") from exc
+        return f"{parts.scheme}://{parts.netloc}{parts.path.rstrip('/')}"
+
+    @field_validator("llm_api_key", mode="before")
+    @classmethod
+    def _empty_llm_api_key_is_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        if isinstance(value, SecretStr) and not value.get_secret_value().strip():
+            return None
+        return value
+
+    @model_validator(mode="after")
+    def _check_llm_settings(self) -> "Settings":
+        if self.llm_provider == "openai_compatible" and not self.llm_model:
+            raise ValueError("LLM_MODEL is required when LLM_PROVIDER=openai_compatible.")
+        if self.llm_api_key is not None:
+            parts = urlsplit(self.llm_base_url)
+            if parts.scheme != "https" and not _is_loopback(parts.hostname or ""):
+                # Error messages deliberately never include the key.
+                raise ValueError("LLM_API_KEY may only be sent over https (or to a loopback address).")
+        return self
 
     @model_validator(mode="after")
     def _check_chunk_sizes(self) -> "Settings":

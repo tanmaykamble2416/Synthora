@@ -86,6 +86,37 @@ class SearchQueryError(AppError):
     code = "INVALID_SEARCH_QUERY"
 
 
+# --- RAG / LLM generation (Day 9). Messages are fixed text: they are logged by app_error_handler,
+# so they never carry the question, the answer, retrieved text, provider responses or keys.
+
+
+class LLMNotConfiguredError(AppError):
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    code = "LLM_NOT_CONFIGURED"
+
+
+class LLMUnavailableError(AppError):
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    code = "LLM_UNAVAILABLE"
+
+
+class LLMTimeoutError(AppError):
+    status_code = status.HTTP_504_GATEWAY_TIMEOUT
+    code = "LLM_TIMEOUT"
+
+
+class LLMInvalidResponseError(AppError):
+    status_code = status.HTTP_502_BAD_GATEWAY
+    code = "LLM_INVALID_RESPONSE"
+
+
+class RagContextOverflowError(AppError):
+    """Passages were retrieved, but none fits RAG_CONTEXT_TOKEN_BUDGET."""
+
+    status_code = status.HTTP_422_UNPROCESSABLE_CONTENT
+    code = "RAG_CONTEXT_OVERFLOW"
+
+
 class PayloadTooLargeError(AppError):
     status_code = status.HTTP_413_CONTENT_TOO_LARGE
     code = "PAYLOAD_TOO_LARGE"
