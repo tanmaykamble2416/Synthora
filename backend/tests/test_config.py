@@ -316,3 +316,73 @@ def test_an_empty_api_key_means_none_and_a_key_is_hidden() -> None:
 def test_llm_and_rag_limits_are_bounded(overrides: dict) -> None:
     with pytest.raises(ValidationError):
         _settings(**overrides)
+
+
+# --- Background jobs: Celery + Redis (Day 10) ---------------------------------------------------------
+
+
+def test_job_defaults_are_off_and_safe() -> None:
+    settings = _settings()
+    assert settings.jobs_enabled is False
+    assert settings.celery_broker_url.get_secret_value() == "redis://127.0.0.1:6379/0"
+    assert settings.celery_visibility_timeout_seconds == 3600
+    assert (settings.job_lease_seconds, settings.job_heartbeat_seconds) == (60, 20)
+    assert settings.job_max_retries == 5
+    assert (settings.job_dispatch_grace_seconds, settings.job_requeue_grace_minutes) == (30, 20)
+    assert settings.embedding_job_batches_per_slice == 1
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [("redis://127.0.0.1:6379/0", "redis://127.0.0.1:6379/0"), ("  redis://127.0.0.1:6380/15 ", "redis://127.0.0.1:6380/15"),
+     ("redis://127.0.0.1", "redis://127.0.0.1"), ("redis://localhost:6379/", "redis://localhost:6379/"),
+     ("redis://:pw@127.0.0.1:6379/0", "redis://:pw@127.0.0.1:6379/0"),
+     ("rediss://user:pw@cache.example.com:6380/1", "rediss://user:pw@cache.example.com:6380/1")],
+)
+def test_broker_urls_that_are_accepted(raw: str, expected: str) -> None:
+    assert _settings(celery_broker_url=raw).celery_broker_url.get_secret_value() == expected
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["amqp://127.0.0.1:5672//", "http://127.0.0.1:6379", "redis://", "redis://127.0.0.1:99999/0",
+     "redis://127.0.0.1:6379/16", "redis://127.0.0.1:6379/db", "redis://127.0.0.1:6379/0?ssl=true",
+     "redis://127.0.0.1:6379/0#x", "redis://:pw@cache.example.com:6379/0"],
+)
+def test_broker_urls_that_are_rejected(url: str) -> None:
+    with pytest.raises(ValidationError):
+        _settings(celery_broker_url=url)
+
+
+def test_broker_password_is_never_echoed_or_logged() -> None:
+    with pytest.raises(ValidationError) as exc_info:
+        _settings(celery_broker_url="redis://:broker-pass-xyz@cache.example.com:6379/0")
+    assert "broker-pass-xyz" not in str(exc_info.value)
+    settings = _settings(celery_broker_url="redis://user:broker-pass-xyz@127.0.0.1:6379/2")
+    assert "broker-pass-xyz" not in repr(settings)
+    assert settings.celery_broker_url_redacted == "redis://user:***@127.0.0.1:6379/2"
+    assert _settings(celery_broker_url="redis://:p@[::1]:6379/0").celery_broker_url_redacted == "redis://:***@[::1]:6379/0"
+    assert _settings().celery_broker_url_redacted == "redis://127.0.0.1:6379/0"
+
+
+def test_visibility_timeout_must_outlast_the_longest_countdown() -> None:
+    # Default EXTRACTION_STALE_MINUTES=15 -> (15 + 1) * 60 + 600 = 1560 s.
+    assert _settings(celery_visibility_timeout_seconds=1560).celery_visibility_timeout_seconds == 1560
+    with pytest.raises(ValidationError):
+        _settings(celery_visibility_timeout_seconds=1559)
+    with pytest.raises(ValidationError):  # 120 stale minutes need at least 7860 s
+        _settings(extraction_stale_minutes=120)
+    assert _settings(extraction_stale_minutes=120, celery_visibility_timeout_seconds=7860).extraction_stale_minutes == 120
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"celery_visibility_timeout_seconds": 299}, {"celery_visibility_timeout_seconds": 86_401},
+     {"job_lease_seconds": 14}, {"job_lease_seconds": 601}, {"job_max_retries": 0}, {"job_max_retries": 21},
+     {"job_dispatch_grace_seconds": 4}, {"job_dispatch_grace_seconds": 3601},
+     {"job_requeue_grace_minutes": 0}, {"job_requeue_grace_minutes": 1441},
+     {"embedding_job_batches_per_slice": 0}, {"embedding_job_batches_per_slice": 1001}],
+)
+def test_job_settings_are_bounded(overrides: dict) -> None:
+    with pytest.raises(ValidationError):
+        _settings(**overrides)

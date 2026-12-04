@@ -27,6 +27,12 @@ EMBEDDING_BATCH_SIZE_MAX = 128
 EMBEDDING_MAX_ATTEMPTS_MIN = 1
 EMBEDDING_MAX_ATTEMPTS_MAX = 10
 EMBEDDING_MAX_ATTEMPTS_DEFAULT = 3
+# Committed embedding batches per background-job slice (Day 10). The upper bound equals the
+# synchronous embedding endpoint's max_batches limit.
+EMBEDDING_JOB_BATCHES_PER_SLICE_MAX = 1000
+# Extra room the broker's visibility timeout must leave above the longest planned task countdown
+# (the "paper busy" deferral of EXTRACTION_STALE_MINUTES + 1 minute), in seconds (Day 10).
+CELERY_VISIBILITY_MARGIN_SECONDS = 600
 
 
 def _is_loopback(host: str) -> bool:
@@ -164,6 +170,61 @@ class Settings(BaseSettings):
     # embedding limit and of LLM_MAX_OUTPUT_TOKENS).
     rag_context_token_budget: int = Field(default=6000, ge=256, le=128_000)
 
+    # --- Background jobs: Celery + Redis (Day 10) ---
+    # Off by default: the job endpoints answer 503 and nothing is ever published. The synchronous
+    # extraction and embedding endpoints work exactly the same either way.
+    jobs_enabled: bool = False
+    # Redis is the Celery BROKER ONLY (no result backend): PostgreSQL holds every job's state.
+    # redis:// or rediss://, host, optional port and database number; no query or fragment.
+    # Credentials are allowed only with rediss:// or a loopback host, and are never logged.
+    celery_broker_url: SecretStr = SecretStr("redis://127.0.0.1:6379/0")
+    # Seconds before Redis hands an unacknowledged message to another worker. Must exceed the
+    # longest planned countdown (EXTRACTION_STALE_MINUTES + 1 minute) plus a margin, or a waiting
+    # task would be delivered twice.
+    celery_visibility_timeout_seconds: int = Field(default=3600, ge=300, le=86_400)
+    # A running job's lease (renewed by a heartbeat every third of it). An execution that stops
+    # renewing for this long is considered dead and its job can be taken over.
+    job_lease_seconds: int = Field(default=60, ge=15, le=600)
+    # Consecutive interrupted or failed executions of one job before it is marked failed.
+    job_max_retries: int = Field(default=5, ge=1, le=20)
+    # A queued job whose message was never confirmed as published is re-dispatched after this.
+    job_dispatch_grace_seconds: int = Field(default=30, ge=5, le=3600)
+    # A queued job not picked up this long after its planned start is re-dispatched (lost message).
+    job_requeue_grace_minutes: int = Field(default=20, ge=1, le=1440)
+    # Committed embedding batches per job slice; each slice is one short Celery task.
+    embedding_job_batches_per_slice: int = Field(default=1, ge=1, le=EMBEDDING_JOB_BATCHES_PER_SLICE_MAX)
+
+    @field_validator("celery_broker_url")
+    @classmethod
+    def _validate_celery_broker_url(cls, value: SecretStr) -> SecretStr:
+        # Messages never include the URL itself: it may carry a password.
+        raw = value.get_secret_value().strip()
+        parts = urlsplit(raw)
+        if parts.scheme not in ("redis", "rediss") or not parts.hostname:
+            raise ValueError("CELERY_BROKER_URL must be a redis:// or rediss:// URL such as redis://127.0.0.1:6379/0.")
+        try:
+            parts.port  # noqa: B018 - raises ValueError for an out-of-range port
+        except ValueError as exc:
+            raise ValueError("CELERY_BROKER_URL has an invalid port.") from exc
+        if parts.query or parts.fragment:
+            raise ValueError("CELERY_BROKER_URL must not contain a query or fragment.")
+        database = parts.path.lstrip("/")
+        if parts.path not in ("", "/") and not (database.isdigit() and 0 <= int(database) <= 15):
+            raise ValueError("CELERY_BROKER_URL path must be a Redis database number (0-15).")
+        if (parts.username or parts.password) and parts.scheme != "rediss" and not _is_loopback(parts.hostname):
+            raise ValueError("CELERY_BROKER_URL credentials may only be sent with rediss:// (or to a loopback host).")
+        return SecretStr(raw)
+
+    @model_validator(mode="after")
+    def _check_visibility_timeout(self) -> "Settings":
+        longest_countdown = (self.extraction_stale_minutes + 1) * 60
+        if self.celery_visibility_timeout_seconds < longest_countdown + CELERY_VISIBILITY_MARGIN_SECONDS:
+            raise ValueError(
+                "CELERY_VISIBILITY_TIMEOUT_SECONDS must be at least (EXTRACTION_STALE_MINUTES + 1) * 60 + "
+                f"{CELERY_VISIBILITY_MARGIN_SECONDS} seconds."
+            )
+        return self
+
     @field_validator("grobid_url")
     @classmethod
     def _validate_grobid_url(cls, value: str) -> str:
@@ -275,6 +336,24 @@ class Settings(BaseSettings):
     @property
     def max_upload_bytes(self) -> int:
         return self.max_upload_size_mb * 1024 * 1024
+
+    @property
+    def celery_broker_url_redacted(self) -> str:
+        """The broker URL safe for logs: any password is replaced by '***'."""
+        parts = urlsplit(self.celery_broker_url.get_secret_value())
+        if parts.password is None:
+            return parts.geturl()
+        user = f"{parts.username}:" if parts.username else ":"
+        host = parts.hostname or ""
+        if ":" in host:  # IPv6 literal
+            host = f"[{host}]"
+        netloc = f"{user}***@{host}" + (f":{parts.port}" if parts.port else "")
+        return parts._replace(netloc=netloc).geturl()
+
+    @property
+    def job_heartbeat_seconds(self) -> float:
+        """How often a running job renews its lease: a third of the lease."""
+        return self.job_lease_seconds / 3
 
 
 @lru_cache

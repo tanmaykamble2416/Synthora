@@ -4,6 +4,46 @@ Tagline: Intelligence Beyond Papers.
 
 ---
 
+## Session: Day 10: Background jobs with Celery + Redis (2026-11-19)
+
+**Status: IMPLEMENTED in phases A-G on `feature/day7-vector-search`, reviewed phase by phase; NOT committed.
+Migration 0006 applied to the TEST database only; the development database is still at `0005`.**
+
+### 1. Completed tasks
+- **A** Read-only architecture audit, then the revised design: PostgreSQL is the only job state, Redis the broker
+  only (no result backend), Windows host worker with the `solo` pool, jobs disabled by default.
+- **B** Redis 7.4 in docker-compose (loopback only, AOF on, `noeviction`); `celery[redis]` 5.6.3 pinned; job
+  settings with validators; the Celery app (JSON only, `acks_late`, `reject_on_worker_lost`, prefetch 1,
+  fail-fast publishing).
+- **C** Migration 0006: `processing_jobs` only (lease columns, dispatch state, CHECKs, a partial unique index
+  = one active job per paper across both kinds); `JobRepository` (conditional transitions, lease fencing,
+  recovery with `SKIP LOCKED`).
+- **D** `JobRunner` (claim, heartbeat, decision mapping, fenced recording), `JobService` (submission order,
+  early refusals, dispatch reliability, the persisted-state → HTTP mapping), `recover_jobs`.
+- **E** The two tasks (`synthora.jobs.run_extraction_job`, `run_embedding_job`), the worker runtime (per-task
+  engine, per-process lazy model holder, worker-startup recovery), `CeleryJobDispatcher`, the recovery CLI.
+- **F** `POST/GET /papers/{id}/jobs`, `GET /jobs/{id}`; the status code comes from the job's persisted state.
+- **G** README section "Background jobs", a live Redis publish/consume test (`RUN_REDIS_TESTS=1`, Redis DB 15),
+  one manual smoke run on a fresh test paper in the test database.
+
+### 2. Not changed
+Day 1-9 business logic, the synchronous `/extract` and `/embeddings` endpoints, existing migrations and
+tables, `paper_chunks`, `paper_chunk_embeddings`, the embedding model configuration. No automatic extraction or
+embedding; no Celery Beat; no backfill.
+
+### 3. Known limitations
+- No Celery Beat: recovery runs at worker startup, on a same-kind re-submit, or from the CLI. A job whose
+  message was lost while a worker keeps running waits for one of those.
+- The `solo` pool runs one task at a time and supports no time limits; tasks are kept short instead.
+- The synchronous endpoints do not consult jobs (by design): a synchronous `/extract` during an embedding job
+  stops that job with `paper_changed` (data stays consistent through the existing guards).
+- With one batch per slice, a failing chunk is retried in the next slice (bounded by `EMBEDDING_MAX_ATTEMPTS`).
+
+### 4. Next steps (need explicit approval)
+Back up, then apply migration 0006 to the development database; set `JOBS_ENABLED=true`; commit.
+
+---
+
 ## Session: Day 6 quality pass: headings, classification, tables, token counting (2026-11-04)
 
 **Status: COMPLETE. Verified on Windows (2026-11-04): full DB suite 816 passed, 4 skipped; live GROBID

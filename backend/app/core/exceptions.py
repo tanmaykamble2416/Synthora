@@ -117,6 +117,51 @@ class RagContextOverflowError(AppError):
     code = "RAG_CONTEXT_OVERFLOW"
 
 
+# --- Background jobs (Day 10). Fixed messages: never the broker URL, task arguments or driver text.
+
+
+class JobsUnavailableError(AppError):
+    """Background jobs are switched off (JOBS_ENABLED=false). The synchronous endpoints still work."""
+
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    code = "JOBS_UNAVAILABLE"
+
+
+class BrokerUnavailableError(AppError):
+    """The job could not be handed to the message broker (Redis down, full or unreachable)."""
+
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    code = "BROKER_UNAVAILABLE"
+
+
+class JobConflictError(AppError):
+    """Another background job is active for the same paper (one active job per paper)."""
+
+    status_code = status.HTTP_409_CONFLICT
+    code = "JOB_CONFLICT"
+
+
+class PaperBusyError(AppError):
+    """An extraction of the paper is running right now (its claim is live, not stale)."""
+
+    status_code = status.HTTP_409_CONFLICT
+    code = "PAPER_BUSY"
+
+
+class PaperNotProcessedError(AppError):
+    """Embedding was requested for a paper whose extraction has not completed."""
+
+    status_code = status.HTTP_409_CONFLICT
+    code = "PAPER_NOT_PROCESSED"
+
+
+class EmbeddingRunActiveError(AppError):
+    """A (synchronous) embedding run holds the paper's embedding lock right now."""
+
+    status_code = status.HTTP_409_CONFLICT
+    code = "EMBEDDING_RUN_ACTIVE"
+
+
 class PayloadTooLargeError(AppError):
     status_code = status.HTTP_413_CONTENT_TOO_LARGE
     code = "PAYLOAD_TOO_LARGE"

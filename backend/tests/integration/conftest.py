@@ -31,6 +31,7 @@ from tests.db_safety import assert_safe_test_database
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 APP_TABLES = (
+    "processing_jobs",
     "paper_chunk_embeddings",
     "paper_references",
     "paper_pages",

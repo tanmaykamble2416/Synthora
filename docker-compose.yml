@@ -1,7 +1,8 @@
 # RESEARCHMIND — local infrastructure.
 #   Day 1: PostgreSQL 16 + pgvector.
 #   Day 6: GROBID (optional document-structure service).
-# Redis, the backend and the frontend are added on the days they are needed.
+#   Day 10: Redis (Celery message broker only; PostgreSQL stays the source of truth).
+# The backend and the frontend are added on the days they are needed.
 name: researchmind
 
 services:
@@ -61,5 +62,42 @@ services:
       retries: 12
       start_period: 60s
 
+  redis:
+    # Day 10. Celery BROKER ONLY: there is no Celery result backend, and every job's state lives in
+    # PostgreSQL (processing_jobs). Losing Redis data can delay a queued job, never corrupt a paper:
+    # jobs whose message was lost are re-dispatched from PostgreSQL by the job recovery routine.
+    # After the first pull, pin the digest for reproducibility (see README).
+    image: redis:7.4.11-alpine
+    container_name: researchmind-redis
+    restart: unless-stopped
+    command:
+      - "redis-server"
+      # AOF: queued messages survive a Redis restart (fsync once per second).
+      - "--appendonly"
+      - "yes"
+      - "--appendfsync"
+      - "everysec"
+      # No RDB snapshots on top of AOF.
+      - "--save"
+      - ""
+      # Never evict keys: an evicted broker key is a silently lost task. When the limit is reached,
+      # writes fail instead, so the API answers 503 (broker unavailable) and nothing is lost.
+      - "--maxmemory"
+      - "${REDIS_MAXMEMORY:-256mb}"
+      - "--maxmemory-policy"
+      - "noeviction"
+    ports:
+      # Bound to 127.0.0.1: this Redis has no password and must not be reachable from the LAN.
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
 volumes:
   postgres_data:
+  redis_data:

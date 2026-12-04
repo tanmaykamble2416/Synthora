@@ -6,6 +6,7 @@ from app.models.paper_chunk_embedding import PaperChunkEmbedding
 from app.models.paper_page import PaperPage
 from app.models.paper_reference import PaperReference
 from app.models.paper_section import PaperSection
+from app.models.processing_job import ProcessingJob
 from app.models.user import User
 from app.models.workspace import Workspace
 
@@ -16,6 +17,7 @@ __all__ = [
     "PaperPage",
     "PaperReference",
     "PaperSection",
+    "ProcessingJob",
     "User",
     "Workspace",
 ]

@@ -16,6 +16,8 @@ from app.repositories.user_repository import UserRepository
 from app.services.embedding_provider import EmbeddingProviderHolder
 from app.services.embedding_service import EmbeddingService
 from app.services.grobid_client import GrobidClient
+from app.services.job_dispatch import JobDispatcher
+from app.services.job_service import JobService
 from app.services.llm_provider import LLMProvider, build_llm_provider
 from app.services.rag_service import RagService
 from app.services.retrieval_service import RetrievalService
@@ -131,3 +133,32 @@ def get_rag_service(
 
 
 RagServiceDep = Annotated[RagService, Depends(get_rag_service)]
+
+
+def get_job_dispatcher() -> JobDispatcher:
+    """Background jobs (Day 10): publishes job messages to the Celery broker (Redis). Imported and
+    built lazily: no Celery import at module load, and building it opens no connection (the first
+    publish does). Overridden by tests with tests/fake_dispatcher.FakeDispatcher."""
+    from app.worker.celery_app import get_celery_app
+    from app.worker.dispatcher import CeleryJobDispatcher
+
+    return CeleryJobDispatcher(get_celery_app())
+
+
+JobDispatcherDep = Annotated[JobDispatcher, Depends(get_job_dispatcher)]
+
+
+def get_job_service(
+    session: DbSession,
+    session_factory: SessionFactoryDep,
+    settings: SettingsDep,
+    dispatcher: JobDispatcherDep,
+    embedding_service: EmbeddingServiceDep,
+) -> JobService:
+    """Background jobs (Day 10): submission and reads on the request session. EmbeddingService is used
+    only read-only (status: ownership, the sync-run lock in pg_locks, model files present); it never
+    loads the model here."""
+    return JobService(session, session_factory, settings, dispatcher, embedding_service)
+
+
+JobServiceDep = Annotated[JobService, Depends(get_job_service)]

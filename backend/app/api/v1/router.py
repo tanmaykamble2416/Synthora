@@ -7,6 +7,7 @@ from app.api.v1.endpoints import (
     embeddings,
     extraction,
     health,
+    jobs,
     papers,
     rag,
     search,
@@ -26,3 +27,4 @@ api_router.include_router(structure.router)
 api_router.include_router(embeddings.router)
 api_router.include_router(search.router)
 api_router.include_router(rag.router)
+api_router.include_router(jobs.router)

@@ -94,7 +94,15 @@ $env:RUN_DB_TESTS="1"; python -m pytest; Remove-Item Env:RUN_DB_TESTS
 # Optional: against the real GROBID container (docker compose up -d grobid)
 $env:RUN_DB_TESTS="1"; $env:RUN_GROBID_TESTS="1"; python -m pytest tests/integration/test_grobid_live.py -v -s
 Remove-Item Env:RUN_DB_TESTS, Env:RUN_GROBID_TESTS
+
+# Optional (Day 10): real Celery messages through the local Redis (docker compose up -d redis).
+# Uses Redis database 15 only (refuses to run if it is not empty) and the test database only.
+$env:RUN_DB_TESTS="1"; $env:RUN_REDIS_TESTS="1"; python -m pytest tests/integration/test_celery_redis_live.py -v
+Remove-Item Env:RUN_DB_TESTS, Env:RUN_REDIS_TESTS
 ```
+
+Every other test replaces the Celery dispatcher with an in-process fake (`tests/fake_dispatcher.py`) and points
+`CELERY_BROKER_URL` at a closed port, so no test can publish to your Redis unless `RUN_REDIS_TESTS=1`.
 
 Tests never call a real GROBID unless `RUN_GROBID_TESTS=1`: everywhere else `GROBID_ENABLED` is forced to
 `false` and GROBID is replaced by an in-process fake that serves the TEI files in `backend/tests/fixtures/tei/`.
@@ -130,6 +138,9 @@ How the development database and files are kept safe from tests:
 | GET | `/api/v1/papers/{id}/sections` | Bearer | Sections in reading order (`limit` ≤ 100) |
 | GET | `/api/v1/papers/{id}/chunks` | Bearer | Retrieval chunks with section heading and page range (`limit` ≤ 50) |
 | GET | `/api/v1/papers/{id}/references` | Bearer | Bibliography parsed by GROBID (`limit` ≤ 100) |
+| **POST** | `/api/v1/papers/{id}/jobs` | Bearer | **Queue a background job** `{"kind": "extraction" \| "embedding"}` → 202 (queued/running) or 200 (already finished) + `Location`; 503 while `JOBS_ENABLED=false` ([Background jobs](#background-jobs-celery--redis-day-10)) |
+| GET | `/api/v1/papers/{id}/jobs` | Bearer | Background jobs of one paper, newest first (`kind`, `limit` ≤ 100, `offset`) |
+| GET | `/api/v1/jobs/{job_id}` | Bearer | One background job's current state (others' → 404) |
 
 Paper responses never include `storage_key` (server file location), `error_message` (raw processing
 errors) or any filesystem path. Both fields stay in the database for server-side use; a failed paper is
@@ -184,8 +195,9 @@ Nothing is guessed.
 `POST /api/v1/papers/{paper_id}/extract` reads the stored PDF with **PyMuPDF** and saves the text of
 **every page** as its own row in `paper_pages`, numbered from 1 exactly as in the PDF. Since Day 6 the same
 request also builds sections, retrieval chunks, references and bibliographic metadata (see
-[Document structure](#document-structure-grobid-and-chunking-day-6)). Extraction is manual and synchronous
-for now (automatic background processing arrives with Celery on Day 10).
+[Document structure](#document-structure-grobid-and-chunking-day-6)). This endpoint is synchronous and stays
+so. Since Day 10 the same work can also run in a background worker, but only when you ask for it (never
+automatically after upload): see [Background jobs](#background-jobs-celery--redis-day-10).
 
 ### Workflow (Day 6: keep the last good extraction)
 
@@ -291,9 +303,10 @@ symbols are kept byte for byte.
 - **Maths** is only as good as the PDF's text layer. Glyphs without a Unicode mapping are dropped (MuPDF reports
   them as NUL), never guessed.
 - **One extraction at a time per server process.** PyMuPDF is not thread-safe, so extractions are serialised
-  by a process-wide lock. Day 10 moves extraction to Celery worker processes.
-- The request waits until extraction finishes. That's fine for typical papers (well under a second in tests),
-  but slow for very large documents until Day 10.
+  by a process-wide lock. An extraction [background job](#background-jobs-celery--redis-day-10) (Day 10) runs
+  in a separate worker process instead.
+- The synchronous request waits until extraction finishes. That's fine for typical papers (well under a second
+  in tests); for very large documents, submit an extraction background job instead.
 - If the client disconnects mid-extraction, the paper can stay `processing` until `EXTRACTION_STALE_MINUTES`
   has passed, after which it can be re-extracted.
 
@@ -422,7 +435,8 @@ Pin the image after the first pull:
   word that PyMuPDF kept split), it is given the preceding paragraph's page. The server logs how many.
 - The fallback has no section structure and finds the bibliography with a heading heuristic.
 - Chunk sizes are in words until Day 7.
-- The GROBID call is synchronous and can take tens of seconds for a long paper; Day 10 moves it to Celery.
+- The GROBID call can take tens of seconds for a long paper. In the synchronous `/extract` request the client
+  waits for it; an extraction [background job](#background-jobs-celery--redis-day-10) waits in the worker instead.
 
 ## File storage architecture
 
@@ -451,6 +465,132 @@ Pin the image after the first pull:
   ```
 
 - **No file contents in PostgreSQL.** Only metadata and the key.
+
+## Background jobs (Celery + Redis, Day 10)
+
+Long-running work (PDF extraction with GROBID, embedding generation) can run in a **Celery worker**
+instead of inside the HTTP request. This is **optional and disabled by default** (`JOBS_ENABLED=false`).
+
+**The synchronous endpoints stay available and unchanged**: `POST /papers/{id}/extract` and
+`POST /papers/{id}/embeddings` behave exactly as before, whether jobs are enabled or not. Nothing is ever
+queued automatically: there is no automatic extraction after upload and no automatic embedding after
+extraction. A job exists only when you submit one.
+
+### Who stores what
+
+| Component | Role |
+|---|---|
+| **PostgreSQL** (`processing_jobs`, migration 0006) | The **only source of truth** for job state: queued / running / succeeded / failed, the error code, the running execution's lease, retry count, dispatch confirmation, results (counts only). |
+| **Redis** (`docker compose up -d redis`) | The Celery **message broker only**. A message carries just the job id. There is **no Celery result backend**: nothing about a job's outcome is stored in Redis. Losing Redis data can delay a queued job (recovery re-dispatches it from PostgreSQL); it can never corrupt a paper. AOF is on, and `maxmemory-policy noeviction` makes a full Redis refuse new messages (HTTP 503) instead of silently dropping them. |
+| **Celery worker** (Windows host, `solo` pool) | Runs one job delivery at a time using the existing services (`ExtractionService`, `EmbeddingService`), unchanged. |
+
+### Configuration (`.env`, all optional)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `JOBS_ENABLED` | `false` | Off: `POST /papers/{id}/jobs` answers **503 `JOBS_UNAVAILABLE`** and nothing is published; a worker acknowledges messages without running them. |
+| `CELERY_BROKER_URL` | `redis://127.0.0.1:6379/0` | `redis://` or `rediss://`, database 0-15. A password only with `rediss://` or a loopback host; never logged. |
+| `REDIS_PORT`, `REDIS_MAXMEMORY` | `6379`, `256mb` | Used by docker-compose (Redis is bound to 127.0.0.1 and has no password). |
+| `CELERY_VISIBILITY_TIMEOUT_SECONDS` | `3600` | When Redis re-delivers an unacknowledged message. Must be ≥ `(EXTRACTION_STALE_MINUTES + 1) * 60 + 600`. |
+| `JOB_LEASE_SECONDS` | `60` | A running job's lease, renewed every third of it by a heartbeat. |
+| `JOB_MAX_RETRIES` | `5` | Consecutive interrupted/failed executions before a job fails (`retries_exhausted` / `worker_lost`). |
+| `JOB_DISPATCH_GRACE_SECONDS` | `30` | A queued job whose message was never confirmed as published is re-dispatched by recovery after this. |
+| `JOB_REQUEUE_GRACE_MINUTES` | `20` | A queued job not picked up this long after its planned start is re-dispatched by recovery. |
+| `EMBEDDING_JOB_BATCHES_PER_SLICE` | `1` | Embedding batches per task; each slice is one short task, the next slice a new message. |
+| `EMBEDDING_NUM_THREADS` | unset | Set it when a worker embeds, so the API and the worker do not each use every core. |
+
+### Enable and run (Windows)
+
+```powershell
+cd D:\Projects\Synthora
+docker compose up -d redis; docker compose ps     # researchmind-redis "healthy"
+cd backend; .\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt                   # Day 10 adds celery[redis]
+# Migration 0006 creates the processing_jobs table (and nothing else). BACK UP FIRST (PROGRESS.md, Day 6):
+alembic upgrade head; alembic current             # expect: 0006 (head)
+# In .env: JOBS_ENABLED=true   (restart the API afterwards)
+
+# Terminal 1: the API
+uvicorn app.main:app --reload
+# Terminal 2: the worker. Windows needs the solo pool (one task at a time; no time limits).
+celery -A app.worker.celery_app worker --pool=solo -Q extraction,embedding --loglevel=INFO
+```
+
+Stop the worker with **Ctrl+C**. Whether it stops between tasks or is killed in the middle of one, nothing
+is lost: an interrupted job's lease expires and the job is recovered (below).
+
+### Submit and follow a job
+
+```powershell
+$h = @{ Authorization = "Bearer $token" }
+# kind: "extraction" or "embedding" (embedding needs a processed paper)
+$job = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/v1/papers/$paperId/jobs" `
+  -Headers $h -ContentType "application/json" -Body '{"kind": "extraction"}'
+Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/v1/jobs/$($job.id)" -Headers $h          # poll
+Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/v1/papers/$paperId/jobs" -Headers $h     # history
+```
+
+| Response | When |
+|---|---|
+| **202** | The job is queued or running (also when you re-submit the same kind: you get the same job back). |
+| **200** | The job already finished: `succeeded`, or `failed` with an `error_code` in the body. |
+| **409** `JOB_CONFLICT` | The paper already has an active job of the **other** kind (one active job per paper, either kind). `details` names it. |
+| **409** `PAPER_NOT_PROCESSED` / `PAPER_BUSY` / `EMBEDDING_RUN_ACTIVE` | Embedding on an unprocessed paper / a synchronous extraction or embedding run is in progress. |
+| **503** `JOBS_UNAVAILABLE` / `BROKER_UNAVAILABLE` / `EMBEDDING_MODEL_UNAVAILABLE` | Jobs disabled / Redis unreachable or full (the job is marked `dispatch_failed`, the paper is free again) / model files missing. |
+| **404** | Not your paper or job (or it was deleted). |
+
+A job response has `status`, `error_code`, `result` (counts only), `retry_count`, `slices_completed`,
+`dispatched` (its message was confirmed as queued) and `stalled` (not picked up in time; submitting the same
+kind again re-dispatches it). Per-chunk embedding progress stays on `GET /papers/{id}/embeddings`.
+
+### Retries, duplicates and crashes (what you can rely on)
+
+- **Exactly one active job per paper**, enforced by PostgreSQL (a partial unique index), also under
+  concurrent submissions. An embedding job keeps the paper reserved between its slices.
+- **Duplicate messages are harmless.** A running job is held by one execution (a lease in PostgreSQL); a
+  second delivery of the same job is acknowledged without doing anything. Under the lease, the existing
+  protections still apply: the paper's extraction claim, the per-paper embedding lock, and embedding writes
+  that never overwrite or duplicate a vector.
+- **Transient database errors** are retried with exponential backoff (30 s, 60 s, ... up to 10 min). A live
+  extraction claim (for example a synchronous `/extract` running) defers the job for
+  `EXTRACTION_STALE_MINUTES + 1` minutes; a running synchronous embedding run defers it 30 s.
+- **Deterministic outcomes are final**: a corrupted/encrypted PDF (`extraction_failed`), a superseded
+  extraction, an unavailable model, a paper re-extracted while it was being embedded (`paper_changed`).
+- **An extraction that already succeeded after you submitted the job is not repeated.**
+- **Embedding runs one batch per task.** Each committed batch is kept; a crash loses at most the batch in
+  progress, which is rolled back and redone. A chunk that fails is retried up to `EMBEDDING_MAX_ATTEMPTS`.
+
+### Recovery (no Celery Beat)
+
+Jobs that no worker would pick up on its own (the API crashed between saving the job and publishing it, a
+lost message, a dead worker whose lease expired) are recovered from PostgreSQL:
+
+1. **automatically when a worker starts** (one bounded scan of up to 100 jobs, only when `JOBS_ENABLED=true`);
+2. **when you re-submit the same kind** for that paper;
+3. **by hand**, from `backend/`:
+
+```powershell
+python -m app.worker.recover_jobs --dry-run      # what would be recovered; changes nothing
+python -m app.worker.recover_jobs                # re-dispatch (or fail at the retry cap); needs JOBS_ENABLED=true
+python -m app.worker.recover_jobs --job-id <uuid> --limit 50
+```
+
+Exit codes: 0 done, 1 database or Redis error (jobs stay queued for the next run), 2 refused (jobs disabled)
+or invalid arguments. Recovery only re-dispatches jobs someone submitted: it never creates jobs, never touches
+papers, chunks or embeddings, and never embeds pending chunks on its own.
+
+### Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| `503 JOBS_UNAVAILABLE` | `JOBS_ENABLED=false` (the default). Set it to `true` in `.env` and restart the API and the worker. |
+| `503 BROKER_UNAVAILABLE` | Redis is not running or is full: `docker compose up -d redis`, `docker exec researchmind-redis redis-cli ping`. Submit again (the failed job is history; the paper is free). |
+| Job stays `queued`, `stalled: true` | No worker is consuming, or its message was lost. Start the worker; startup recovery re-dispatches it. Or re-submit the same kind, or run `python -m app.worker.recover_jobs`. |
+| Job stays `running` after a worker crash | It waits for its lease (`JOB_LEASE_SECONDS`) to expire. Restart the worker (startup recovery) or run the recovery CLI. |
+| `409 JOB_CONFLICT` | One active job per paper: wait for the other job (see `details`) to finish. |
+| `failed` / `retries_exhausted` or `worker_lost` | The job hit `JOB_MAX_RETRIES`. See the worker log (job id, fixed labels only), fix the cause, then submit again. |
+| Worker log: "JOBS_ENABLED=false: ... acknowledge job messages without running them" | The worker's environment has jobs disabled; the jobs stay queued. Enable jobs and restart the worker. |
+| Worker fails to start on Windows with a pool error | Use `--pool=solo` (prefork is not supported on Windows). |
 
 ## Manual testing (Swagger UI)
 
@@ -541,5 +681,5 @@ during Day 3 testing (keys starting `manual/`) have no file. Deleting them works
 - `infra/postgres/init/*.sql` only runs when the data volume is empty. Alembic is the source of truth for the schema.
 - Never run `docker compose down -v`: `-v` deletes the database volume.
 - Pin the images after first pull: `docker image inspect pgvector/pgvector:pg16 --format "{{index .RepoDigests 0}}"`
-  (same for `grobid/grobid:0.9.1-crf`).
+  (same for `grobid/grobid:0.9.1-crf` and `redis:7.4.11-alpine`).
 - GROBID is published on `127.0.0.1:8070` only; it has no authentication.

@@ -19,8 +19,9 @@ APP_TABLES = {
     "paper_pages",
     "paper_references",
     "paper_chunk_embeddings",
+    "processing_jobs",
 }
-HEAD_REVISION = "0005"
+HEAD_REVISION = "0006"
 
 
 def _query(url: URL, sql: str) -> list[tuple]:
@@ -441,3 +442,119 @@ def test_every_constraint_matches_the_models_exactly(test_db_url: URL) -> None:
     migrated, modelled = asyncio.run(run())
     assert len(migrated) > 50
     assert migrated == modelled
+
+
+# --- Day 10: migration 0006 (processing_jobs) ----------------------------------------------------
+
+_JOB = "00000000-0000-0000-0000-00000000da01"
+_ROW_COUNTS_SQL = (
+    "SELECT (SELECT count(*) FROM users), (SELECT count(*) FROM workspaces), (SELECT count(*) FROM papers), "
+    "(SELECT count(*) FROM paper_pages), (SELECT count(*) FROM paper_sections), (SELECT count(*) FROM paper_chunks), "
+    "(SELECT count(*) FROM paper_references), (SELECT count(*) FROM paper_chunk_embeddings)"
+)
+_EMBEDDING_STATE_SQL = (
+    "SELECT chunk_id::text, embedding_config, status, attempts, input_sha256, embedding::text, updated_at::text "
+    "FROM paper_chunk_embeddings ORDER BY chunk_id"
+)
+_SCHEMA_SQL = (
+    "SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull FROM pg_attribute a "
+    "JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE n.nspname = 'public' AND c.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped "
+    "AND c.relname NOT IN ('processing_jobs', 'alembic_version') ORDER BY 1, 2"
+)
+_CONSTRAINTS_SQL = (
+    "SELECT c.relname, k.conname, pg_get_constraintdef(k.oid) FROM pg_constraint k "
+    "JOIN pg_class c ON c.oid = k.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE n.nspname = 'public' AND c.relname NOT IN ('processing_jobs', 'alembic_version') ORDER BY 1, 2"
+)
+_INDEXES_SQL = (
+    "SELECT tablename, indexname, indexdef FROM pg_indexes WHERE schemaname = 'public' "
+    "AND tablename NOT IN ('processing_jobs', 'alembic_version') ORDER BY 1, 2"
+)
+
+
+def _existing_schema(url: URL) -> tuple[list, list, list]:
+    return _query(url, _SCHEMA_SQL), _query(url, _CONSTRAINTS_SQL), _query(url, _INDEXES_SQL)
+
+
+def test_0006_creates_only_processing_jobs_and_keeps_every_existing_row(
+    alembic_config: Config, test_db_url: URL
+) -> None:
+    command.downgrade(alembic_config, "0005")
+    try:
+        _seed_day6_rows(test_db_url)
+        _execute(
+            test_db_url,
+            "INSERT INTO paper_chunk_embeddings (chunk_id, embedding_config, status, embedding, input_token_count, "
+            f"input_sha256) VALUES ('{_CHUNK_A}', 'cfg', 'embedded', array_fill(0.1, ARRAY[384])::vector, 7, "
+            "repeat('a', 64))",
+        )
+        rows_before = _query(test_db_url, _DAY6_STATE_SQL)
+        embeddings_before = _query(test_db_url, _EMBEDDING_STATE_SQL)
+        counts_before = _query(test_db_url, _ROW_COUNTS_SQL)
+        schema_before = _existing_schema(test_db_url)
+        tables_before = _tables(test_db_url)
+        assert "processing_jobs" not in tables_before
+
+        command.upgrade(alembic_config, "0006")
+        assert _tables(test_db_url) == tables_before | {"processing_jobs"}
+        # No existing column, constraint, index or row changed (updated_at included); no backfill.
+        assert _existing_schema(test_db_url) == schema_before
+        assert _query(test_db_url, _DAY6_STATE_SQL) == rows_before
+        assert _query(test_db_url, _EMBEDDING_STATE_SQL) == embeddings_before
+        assert _query(test_db_url, _ROW_COUNTS_SQL) == counts_before
+        assert _query(test_db_url, "SELECT count(*) FROM processing_jobs") == [(0,)]
+
+        _execute(
+            test_db_url,
+            f"INSERT INTO processing_jobs (id, paper_id, workspace_id, kind) VALUES ('{_JOB}', '{_PROCESSED}', "
+            f"'{_WS}', 'embedding')",
+        )
+        command.downgrade(alembic_config, "0005")
+        assert _tables(test_db_url) == tables_before  # only processing_jobs is gone
+        assert _existing_schema(test_db_url) == schema_before
+        assert _query(test_db_url, _DAY6_STATE_SQL) == rows_before
+        assert _query(test_db_url, _EMBEDDING_STATE_SQL) == embeddings_before
+        assert _query(test_db_url, _ROW_COUNTS_SQL) == counts_before
+        assert _query(test_db_url, "SELECT version_num FROM alembic_version") == [("0005",)]
+    finally:
+        command.upgrade(alembic_config, "head")
+        _remove_seed(test_db_url)
+    assert _query(test_db_url, "SELECT version_num FROM alembic_version") == [(HEAD_REVISION,)]
+
+
+def test_0006_constraints_keys_and_indexes_exist(test_db_url: URL) -> None:
+    rows = _query(
+        test_db_url, "SELECT conname, contype::text FROM pg_constraint WHERE conrelid = 'processing_jobs'::regclass"
+    )
+    assert set(rows) == {
+        ("pk_processing_jobs", "p"),
+        ("fk_processing_jobs_paper_id_workspace_id_papers", "f"),
+        ("ck_processing_jobs_kind_valid", "c"),
+        ("ck_processing_jobs_status_valid", "c"),
+        ("ck_processing_jobs_error_code_valid", "c"),
+        ("ck_processing_jobs_last_error_code_valid", "c"),
+        ("ck_processing_jobs_error_code_only_when_failed", "c"),
+        ("ck_processing_jobs_lease_only_when_running", "c"),
+        ("ck_processing_jobs_lease_task_id_not_empty", "c"),
+        ("ck_processing_jobs_running_has_started", "c"),
+        ("ck_processing_jobs_finished_only_when_terminal", "c"),
+        ("ck_processing_jobs_retry_count_non_negative", "c"),
+        ("ck_processing_jobs_slices_completed_non_negative", "c"),
+    }
+    fk = _query(
+        test_db_url,
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'fk_processing_jobs_paper_id_workspace_id_papers'",
+    )
+    assert fk == [("FOREIGN KEY (paper_id, workspace_id) REFERENCES papers(id, workspace_id) ON DELETE CASCADE",)]
+    indexes = dict(_query(test_db_url, "SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'processing_jobs'"))
+    assert set(indexes) == {
+        "pk_processing_jobs",
+        "uq_processing_jobs_active_paper",
+        "ix_processing_jobs_status_next_attempt_at",
+        "ix_processing_jobs_paper_id_created_at",
+        "ix_processing_jobs_workspace_id_created_at",
+    }
+    active = indexes["uq_processing_jobs_active_paper"]
+    assert active.startswith("CREATE UNIQUE INDEX uq_processing_jobs_active_paper ON public.processing_jobs")
+    assert "(paper_id)" in active and "'queued'" in active and "'running'" in active and "WHERE" in active
