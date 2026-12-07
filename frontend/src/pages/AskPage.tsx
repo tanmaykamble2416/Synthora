@@ -132,7 +132,7 @@ function AnswerView({ data, workspaceId }: { data: RagAskResponse; workspaceId: 
   }
 
   return (
-    <div className="grid gap-6 lg:grid-cols-[1fr_380px]">
+    <div className="grid gap-6 xl:grid-cols-[1fr_360px]">
       <div className="min-w-0 space-y-4">
         {data.status === "no_relevant_sources" && (
           <Alert tone="warn" title="No relevant sources found">
@@ -199,7 +199,7 @@ function AnswerView({ data, workspaceId }: { data: RagAskResponse; workspaceId: 
         <Diagnostics data={data} />
       </div>
 
-      <aside className="space-y-2 lg:sticky lg:top-0 lg:max-h-[calc(100vh-4rem)] lg:self-start lg:overflow-y-auto">
+      <aside className="space-y-2 xl:sticky xl:top-0 xl:max-h-[calc(100vh-4rem)] xl:self-start xl:overflow-y-auto">
         <h2 className="text-xs font-semibold tracking-wide text-subtle uppercase">
           Sources <span className="font-normal">· {data.sources.length}</span>
         </h2>

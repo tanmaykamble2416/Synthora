@@ -258,7 +258,12 @@ export function Modal({
   useEffect(() => {
     const dialog = ref.current;
     if (!dialog) return;
-    if (open && !dialog.open) dialog.showModal();
+    if (open && !dialog.open) {
+      dialog.showModal();
+      // showModal() focuses the first focusable element (the header's Close button). Move focus to
+      // the first form field instead, so dialogs with forms can be typed into immediately.
+      dialog.querySelector<HTMLElement>("[data-modal-body] input, [data-modal-body] textarea, [data-modal-body] select")?.focus();
+    }
     if (!open && dialog.open) dialog.close();
   }, [open]);
 
@@ -286,7 +291,9 @@ export function Modal({
               <X className="h-4 w-4" />
             </Button>
           </div>
-          <div className="overflow-y-auto px-5 py-4">{children}</div>
+          <div data-modal-body className="overflow-y-auto px-5 py-4">
+            {children}
+          </div>
           {footer && <div className="flex justify-end gap-2 border-t border-line px-5 py-3">{footer}</div>}
         </div>
       )}
@@ -350,6 +357,7 @@ export function Segmented<K extends string>({
           key={opt.key}
           type="button"
           title={opt.title}
+          aria-label={opt.label}
           aria-pressed={opt.key === value}
           onClick={() => onChange(opt.key)}
           className={cn(

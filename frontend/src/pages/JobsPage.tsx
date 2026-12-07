@@ -73,9 +73,7 @@ export function JobsPage() {
           <Card>
             <ul className="divide-y divide-line">
               {active.map((job) => (
-                <Link key={job.id} to={`/w/${workspaceId}/papers/${job.paper_id}`} className="block hover:bg-surface-2">
-                  <JobRow job={job} paperTitle={titles.get(job.paper_id)} />
-                </Link>
+                <JobRow key={job.id} job={job} paperTitle={titles.get(job.paper_id)} href={`/w/${workspaceId}/papers/${job.paper_id}`} />
               ))}
             </ul>
           </Card>
@@ -87,9 +85,7 @@ export function JobsPage() {
           <Card>
             <ul className="divide-y divide-line">
               {finished.slice(0, 50).map((job) => (
-                <Link key={job.id} to={`/w/${workspaceId}/papers/${job.paper_id}`} className="block hover:bg-surface-2">
-                  <JobRow job={job} paperTitle={titles.get(job.paper_id)} />
-                </Link>
+                <JobRow key={job.id} job={job} paperTitle={titles.get(job.paper_id)} href={`/w/${workspaceId}/papers/${job.paper_id}`} />
               ))}
             </ul>
           </Card>

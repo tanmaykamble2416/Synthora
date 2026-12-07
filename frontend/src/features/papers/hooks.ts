@@ -1,3 +1,4 @@
+import { useCallback } from "react";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { jobsApi, papersApi } from "@/api/endpoints";
 import { qk } from "@/api/queryKeys";
@@ -85,7 +86,8 @@ export function useSubmitJob(paperId: Uuid) {
 /** Refreshes everything derived from a paper after processing finishes. */
 export function useInvalidatePaper() {
   const qc = useQueryClient();
-  return (paperId: Uuid) => qc.invalidateQueries({ queryKey: ["papers", paperId] });
+  // Stable identity (useCallback) so effects that depend on it don't re-run every render.
+  return useCallback((paperId: Uuid) => qc.invalidateQueries({ queryKey: ["papers", paperId] }), [qc]);
 }
 
 export function useSyncExtract(paperId: Uuid) {

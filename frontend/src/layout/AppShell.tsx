@@ -166,6 +166,7 @@ function WorkspaceSwitcher({ currentId, onNavigate, onCreate }: { currentId: str
         onClick={() => setOpen((o) => !o)}
         className="flex w-full items-center gap-2 rounded-lg border border-line bg-surface-2 px-2.5 py-2 text-left hover:border-subtle"
         aria-expanded={open}
+        aria-label={`Switch workspace (current: ${current?.name ?? "none"})`}
       >
         <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded bg-surface-3 text-[11px] font-semibold">
           {(current?.name ?? "W").charAt(0).toUpperCase()}

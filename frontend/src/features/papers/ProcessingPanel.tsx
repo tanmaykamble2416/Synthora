@@ -7,9 +7,11 @@
  */
 
 import { useEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Cpu, FileSearch, Layers, Play, Zap } from "lucide-react";
 import { ApiError } from "@/api/client";
 import { describeError, JOB_ERROR_TEXT, PAPER_FAILURE_TEXT } from "@/api/errors";
+import { qk } from "@/api/queryKeys";
 import type { JobKind, JobRead, PaperRead } from "@/api/types";
 import { JobStatusBadge, PaperStatusBadge } from "@/components/StatusBadges";
 import { useToast } from "@/components/Toaster";
@@ -28,6 +30,7 @@ export function ProcessingPanel({ paper }: { paper: PaperRead }) {
   const syncExtract = useSyncExtract(paper.id);
   const syncEmbed = useSyncEmbed(paper.id);
   const invalidate = useInvalidatePaper();
+  const queryClient = useQueryClient();
   const [jobsUnavailable, setJobsUnavailable] = useState<string | null>(null);
 
   const processed = paper.status === "processed";
@@ -37,10 +40,14 @@ export function ProcessingPanel({ paper }: { paper: PaperRead }) {
     poll: activeJob?.kind === "embedding" || syncEmbed.isPending,
   });
 
-  // When a job leaves queued/running, refresh the paper and everything derived from it.
+  // When a job starts or changes state, refresh the paper record (its status becomes "processing"
+  // while extraction runs). When it leaves queued/running, refresh everything derived from it.
   const lastActive = useRef<JobRead | null>(null);
   useEffect(() => {
     const prev = lastActive.current;
+    if (activeJob && (!prev || prev.id !== activeJob.id || prev.status !== activeJob.status)) {
+      void queryClient.invalidateQueries({ queryKey: qk.paper(paper.id), exact: true });
+    }
     if (prev && !activeJob) {
       const finished = jobs.data?.items.find((j) => j.id === prev.id);
       void invalidate(paper.id);
@@ -49,7 +56,7 @@ export function ProcessingPanel({ paper }: { paper: PaperRead }) {
         toast("error", `${jobKindLabel(finished.kind)} failed`, finished.error_code ? JOB_ERROR_TEXT[finished.error_code] : undefined);
     }
     lastActive.current = activeJob;
-  }, [activeJob, jobs.data, invalidate, paper.id, toast]);
+  }, [activeJob, jobs.data, invalidate, paper.id, toast, queryClient]);
 
   function runJob(kind: JobKind) {
     setJobsUnavailable(null);

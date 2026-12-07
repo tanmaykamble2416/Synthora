@@ -48,7 +48,7 @@ export function PaperDetailPage() {
   return (
     <>
       {back}
-      <div className="grid gap-6 lg:grid-cols-[1fr_340px]">
+      <div className="grid gap-6 xl:grid-cols-[1fr_340px]">
         <div className="min-w-0 space-y-6">
           <header>
             <h1 className="text-xl leading-snug font-semibold tracking-tight">{paperDisplayTitle(p)}</h1>
@@ -101,7 +101,7 @@ export function PaperDetailPage() {
           <PaperContentTabs paper={p} />
         </div>
 
-        <aside className="space-y-4 lg:sticky lg:top-0 lg:self-start">
+        <aside className="space-y-4 xl:sticky xl:top-0 xl:self-start">
           <ProcessingPanel paper={p} />
           <Card className="p-4 text-xs">
             <h2 className="mb-2 font-semibold text-fg">File</h2>
